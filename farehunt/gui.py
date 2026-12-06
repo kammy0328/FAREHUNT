@@ -286,11 +286,14 @@ class WatchEditor(ctk.CTkToplevel):
             b.pack(side="left")
             pf = ctk.CTkFrame(s, fg_color="transparent")
             pf.pack(fill="x", padx=(90, 0), pady=(0, 6))
-            for name, val in self.PRESETS:
+            presets = self.PRESETS + ([("저녁~새벽 1시", [17, 1])] if key == "return_hours" else [])
+            for name, val in presets:
                 SmallBtn(pf, name, lambda a=a, b=b, v=val: (a.set(f"{v[0]}시" if v else "상관없음"),
                                                           b.set(f"{v[1]}시" if v else "상관없음"),
                                                           self._update_cost())).pack(side="left", padx=2)
             self.time_rows[key] = (a, b)
+        self.l_wrap = label(s, "", 11, MUTED, wraplength=560, justify="left")
+        self.l_wrap.pack(anchor="w", padx=(90, 0))
         f = ctk.CTkFrame(s, fg_color="transparent")
         f.pack(fill="x", pady=(6, 0))
         label(f, "인원", 12, width=90, anchor="w").pack(side="left")
@@ -495,6 +498,12 @@ class WatchEditor(ctk.CTkToplevel):
         return w
 
     def _update_cost(self):
+        if hasattr(self, "l_wrap") and hasattr(self, "time_rows"):
+            a, b = self.time_rows["return_hours"]
+            x, y = self._hour(a.get()), self._hour(b.get())
+            self.l_wrap.configure(text=(f"끝 시각이 시작보다 빠르면 다음날 새벽까지 포함해요: 귀국일 {x}시부터 다음날 {y}시 59분 출발까지 "
+                                        "(다음날 새벽편은 네이버·스카이스캐너로 한 번 더 조회)")
+                                  if x is not None and y is not None and x > y else "")
         if not hasattr(self, "l_cost") or not hasattr(self, "o_int"):
             return
         try:
@@ -662,7 +671,8 @@ class WatchesPage(ctk.CTkFrame):
         if w.get("outbound_hours"):
             cond.append(f"가는 편 {w['outbound_hours'][0]}~{w['outbound_hours'][1]}시")
         if w.get("return_hours"):
-            cond.append(f"오는 편 {w['return_hours'][0]}~{w['return_hours'][1]}시")
+            a, b = w["return_hours"]
+            cond.append(f"오는 편 {a}~{'다음날 ' if int(a) > int(b) else ''}{b}시")
         if w.get("include_bag"):
             cond.append("수하물 포함")
         label(c, "  ·  ".join(cond), 12, MUTED).grid(row=1, column=0, columnspan=2, sticky="w", padx=18, pady=(2, 6))

@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 
 def app_dir() -> Path:
@@ -63,7 +63,7 @@ def new_watch(**kw) -> dict:
         "adults": 1,
         "nonstop_only": False,
         "outbound_hours": [9, 16],    # outbound departs 09:00~16:59 (None = any time)
-        "return_hours": [17, 23],     # return departs 17:00~23:59
+        "return_hours": [17, 1],      # return departs 17:00~ next day 01:59 (end < start = past midnight)
         "include_bag": True,          # compare prices with 1 checked bag per person each way
         "target_price": 0,            # KRW, 0 = off. At/below this = 역대급 alert
         "deal_pct": 15,               # % below recent median -> 특가
@@ -84,7 +84,7 @@ def default_watches() -> list[dict]:
             origin="SEL", destination="OSA", mode="flex",
             flex_days_ahead=90, flex_trip_min=3, flex_trip_max=6,
             deal_pct=20, mega_pct=35, interval_hours=24,
-            outbound_hours=[9, 16], return_hours=[17, 23],
+            outbound_hours=[9, 16], return_hours=[17, 1],
             sources={"google": False, "skyscanner": True, "naver": True},
             note="앞으로 90일 출발 왕복을 매일 훑어서 평소보다 크게 싼 날짜가 나오면 알림",
         ),
@@ -92,9 +92,9 @@ def default_watches() -> list[dict]:
             name="오사카→서울 2월 일정",
             origin="OSA", destination="SEL", mode="fixed",
             date_pairs=[["2027-02-07", "2027-02-11"], ["2027-02-20", "2027-02-23"]],
-            outbound_hours=[9, 16], return_hours=[17, 23], interval_hours=12,
+            outbound_hours=[9, 16], return_hours=[17, 1], interval_hours=12,
             sources={"google": True, "skyscanner": True, "naver": True},
-            note="가는 편 09~16시, 귀국편 17~23시 출발 · 위탁수하물 포함 가격",
+            note="가는 편 09~16시, 귀국편 17시~다음날 01시 출발 · 위탁수하물 포함 가격",
         ),
     ]
 
@@ -126,6 +126,7 @@ DEFAULT_SETTINGS = {
 
 
 SKY_RESULTS_PER_SEARCH = 25
+NEXT_DAY_SKY_RESULTS = 10   # extra search for just-after-midnight returns (few flights)
 APIFY_PER_ROW = 0.0009      # topapi~skyscanner-scraper itinerary row
 APIFY_PER_DAY = 0.001       # calendar price-day row
 SERPAPI_FREE = 250
@@ -143,7 +144,11 @@ def estimate_monthly(w: dict) -> dict:
         return {"google": 4 if src.get("google") else 0, "apify_usd": round(usd, 2) if src.get("skyscanner") else 0}
     pairs = max(len(w.get("date_pairs") or []), 1)
     g = int(runs * pairs) if src.get("google") else 0
-    usd = runs * pairs * SKY_RESULTS_PER_SEARCH * APIFY_PER_ROW if src.get("skyscanner") else 0
+    per = SKY_RESULTS_PER_SEARCH
+    rh = w.get("return_hours")
+    if rh and int(rh[0]) > int(rh[1]):   # + next-day early-morning search
+        per += NEXT_DAY_SKY_RESULTS
+    usd = runs * pairs * per * APIFY_PER_ROW if src.get("skyscanner") else 0
     return {"google": g, "apify_usd": round(usd, 2)}
 
 
@@ -201,6 +206,11 @@ class Settings:
                         w.update(origin="SEL", destination="OSA", name="서울→오사카 상시 (역대급 특가)",
                                  id=uuid.uuid4().hex[:10])  # new id -> fresh calendar and history
                 self.data["migrated_flex_sel_osa"] = True
+            if not self.data.get("migrated_return_past_midnight"):  # v1.3.1, ids untouched
+                for w in self.data["watches"]:
+                    if w.get("return_hours") == [17, 23]:
+                        w["return_hours"] = [17, 1]
+                self.data["migrated_return_past_midnight"] = True
             if not self.data.get("bag_fees"):
                 from .baggage import DEFAULT_BAG_FEES
                 self.data["bag_fees"] = copy.deepcopy(DEFAULT_BAG_FEES)

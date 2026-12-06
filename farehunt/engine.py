@@ -9,7 +9,7 @@ import traceback
 from typing import Callable
 
 from . import baggage, chart, detector, links, notify
-from .config import SKY_RESULTS_PER_SEARCH, Settings
+from .config import NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
 from .sources.base import Offer, SourceError, passes_time_filter
@@ -64,7 +64,10 @@ def leg_lines(label: str, leg: dict) -> list[str]:
 
 
 def hours_txt(rng) -> str:
-    return f"{int(rng[0]):02d}~{int(rng[1]):02d}시" if rng else "상관없음"
+    if not rng:
+        return "상관없음"
+    nxt = " (다음날 새벽 포함)" if int(rng[0]) > int(rng[1]) else ""
+    return f"{int(rng[0]):02d}~{int(rng[1]):02d}시{nxt}"
 
 
 class Sources:
@@ -79,12 +82,16 @@ class Sources:
                              w.get("return_hours"), self.s.get("currency"))
 
     def google_return(self, w, offer):
+        rh = w.get("return_hours")
+        if rh and int(rh[0]) > int(rh[1]):
+            rh = [int(rh[0]), 23]
         return google.return_leg(self.s.get("serpapi_key"), w["origin"], w["destination"], offer.depart_date,
                                  offer.return_date, offer.extra.get("departure_token"), w["adults"],
-                                 w["nonstop_only"], w.get("outbound_hours"), w.get("return_hours"),
+                                 w["nonstop_only"], w.get("outbound_hours"), rh,
                                  self.s.get("currency"))
 
-    def skyscanner(self, w, dep, ret, max_results=SKY_RESULTS_PER_SEARCH):
+    def skyscanner(self, w, dep, ret, max_results=None):
+        max_results = max_results or w.get("_sky_max") or SKY_RESULTS_PER_SEARCH
         return skyscanner.search(self.s.get("apify_token"), self.s.get("apify_actor"), w["origin"],
                                  w["destination"], dep, ret, w["adults"], w["nonstop_only"],
                                  self.s.get("market"), self.s.get("currency"), max_results)
@@ -171,7 +178,7 @@ class Engine:
             o.extra.update(base=o.price, bag=fee, bag_known=known)
             o.price += fee
 
-    def _collect(self, w, dep, ret) -> tuple[list[Offer], dict, list[str]]:
+    def _collect_once(self, w, dep, ret) -> tuple[list[Offer], dict, list[str]]:
         offers, insights, errors = [], {}, []
         srcs = w.get("sources", {})
         oh, rh = w.get("outbound_hours"), w.get("return_hours")
@@ -191,6 +198,29 @@ class Engine:
             except SourceError as e:
                 errors.append(f"{SOURCE_NAMES[key]}: {e}")
                 self._track(w, key, False, str(e))
+        return offers, insights, errors
+
+    def _collect(self, w, dep, ret) -> tuple[list[Offer], dict, list[str]]:
+        """All offers for one date pair. A return window that crosses midnight (e.g. 17~1시) also
+        covers flights leaving just after midnight on the next day: those need a second search
+        dated ret+1 (Naver + a small Skyscanner search; Google is skipped to save its free quota)."""
+        rh = w.get("return_hours")
+        if not (ret and rh and int(rh[0]) > int(rh[1])):
+            offers, insights, errors = self._collect_once(w, dep, ret)
+            self._apply_bags(w, offers)
+            return offers, insights, errors
+        same_day = dict(w, return_hours=[int(rh[0]), 23])
+        offers, insights, errors = self._collect_once(same_day, dep, ret)
+        nxt = (dt.date.fromisoformat(ret) + dt.timedelta(days=1)).isoformat()
+        src = w.get("sources", {})
+        late = dict(w, return_hours=[0, int(rh[1])], _sky_max=NEXT_DAY_SKY_RESULTS,
+                    sources={"skyscanner": bool(src.get("skyscanner")), "naver": bool(src.get("naver"))})
+        if any(late["sources"].values()):
+            o2, _, e2 = self._collect_once(late, dep, nxt)
+            for o in o2:
+                o.extra["next_day_return"] = True
+            offers += o2
+            errors += [f"{e} (다음날 새벽편)" for e in e2]
         self._apply_bags(w, offers)
         return offers, insights, errors
 
@@ -309,7 +339,7 @@ class Engine:
                 self._log(w["id"], "warn", f"{dep}~{ret} {e}")
             per = self._per_source_min(offers)
             for src, o in per.items():
-                self.db.add_obs(w["id"], key, src, o.price, dep, ret, o.url)
+                self.db.add_obs(w["id"], key, src, o.price, o.depart_date, o.return_date, o.url)
             best = self._best(offers)
             if not best:
                 summaries.append(f"{dep}~{ret or '편도'}: 조건에 맞는 항공편 없음")
@@ -319,10 +349,11 @@ class Engine:
             ins = insights if not w.get("include_bag") else None  # Google's price level is bag-less
             v = detector.evaluate(best.price, hist, allmin, w["deal_pct"], w["mega_pct"],
                                   w.get("target_price") or 0, ins)
-            self.db.add_obs(w["id"], key, "best", best.price, dep, ret, best.url, best.to_dict())
+            self.db.add_obs(w["id"], key, "best", best.price, best.depart_date, best.return_date, best.url, best.to_dict())
             fired = self._fire(w, key, v, best, per) if v.tier else False
             tag = f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]" if v.tier else ""
-            summaries.append(f"{dep}~{ret or '편도'}: {fmt(best.price)} ({SOURCE_NAMES.get(best.source, best.source)}){tag}")
+            nd = f" (귀국 {best.return_date[5:]} {best.return_time[11:16]}, 다음날 새벽)" if best.extra.get('next_day_return') else ""
+            summaries.append(f"{dep}~{ret or '편도'}: {fmt(best.price)} ({SOURCE_NAMES.get(best.source, best.source)}){nd}{tag}")
         return " | ".join(summaries)
 
     def _check_flex(self, w) -> str:
@@ -387,7 +418,7 @@ class Engine:
         per = self._per_source_min(offers)
         rt = self._best(offers)
         if rt:
-            self.db.add_obs(w["id"], key, "best", rt.price, d, r, rt.url, rt.to_dict())
+            self.db.add_obs(w["id"], key, "best", rt.price, rt.depart_date, rt.return_date, rt.url, rt.to_dict())
             summary += f" · 왕복 확인 {fmt(rt.price)} ({SOURCE_NAMES.get(rt.source, rt.source)})"
         elif offers == [] and not errors and (hot or w.get("sources", {}).get("naver")):
             summary += " · 조건에 맞는 왕복 없음"

@@ -411,7 +411,7 @@ def test_flex_quiet_run_checks_round_trip_with_naver_only(env):
         fake.cal_back[d] = 90000 + (i % 3) * 3000
     calls = []
     fake.naver = lambda w, d, r: calls.append((d, r)) or [Offer("naver", 230000, d, r, airline="진에어", url="n")]
-    w = new_watch(mode="flex", flex_days_ahead=30, include_bag=True,
+    w = new_watch(mode="flex", flex_days_ahead=30, include_bag=True, return_hours=[17, 23],
                   sources={"google": True, "skyscanner": True, "naver": True})
     msg = eng.check_watch(w)
     assert len(calls) == 1 and not any(c[0] in ("google", "sky") for c in fake.calls)  # no paid searches
@@ -432,3 +432,39 @@ def test_place_search_choseong():
     assert places.fuzzy_find("ㅎㅋ", "후쿠오카") == 0
     assert places.describe("OSA") == "오사카 (OSA)" and places.describe("XYZ") == "XYZ"
     assert len({p.code for p in places.PLACES}) == len(places.PLACES)
+
+
+def test_return_window_past_midnight(env):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=32)).isoformat()
+    nxt = (dt.date.today() + dt.timedelta(days=33)).isoformat()
+    calls = []
+
+    def sky(w, d, r):
+        calls.append(("sky", r, w["return_hours"], w.get("_sky_max")))
+        if r == nxt:   # 00:30 next day, cheaper
+            return [Offer("skyscanner", 200000, d, r, url="late", depart_time=f"{d}T10:00:00", return_time=f"{r}T00:30:00")]
+        return [Offer("skyscanner", 260000, d, r, url="eve", depart_time=f"{d}T10:00:00", return_time=f"{r}T19:00:00"),
+                Offer("skyscanner", 150000, d, r, url="morning", depart_time=f"{d}T10:00:00", return_time=f"{r}T08:00:00")]
+
+    def goo(w, d, r):
+        calls.append(("google", r, w["return_hours"]))
+        return [], {}
+    fake.skyscanner, fake.google = sky, goo
+    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], outbound_hours=[9, 16], return_hours=[17, 1],
+                  include_bag=False, sources={"google": True, "skyscanner": True, "naver": False})
+    msg = eng.check_watch(w)
+    assert ("sky", ret, [17, 23], None) in calls and ("sky", nxt, [0, 1], 10) in calls
+    assert ("google", ret, [17, 23]) in calls and not any(c[0] == "google" and c[1] == nxt for c in calls)
+    assert "200,000원" in msg            # next-day 00:30 return wins; 08:00 return filtered out
+    best = [r for r in db.latest(w["id"], 10) if r["source"] == "best"][0]
+    assert best["key"] == f"{dep}|{ret}" and best["ret"] == nxt
+
+
+def test_return_past_midnight_migration(tmp_path):
+    import json
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"watches": [dict(new_watch(), id="keep", return_hours=[17, 23])]}))
+    w = Settings(p).watches()[0]
+    assert w["return_hours"] == [17, 1] and w["id"] == "keep"
