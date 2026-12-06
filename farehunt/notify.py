@@ -1,0 +1,63 @@
+"""Telegram, Windows toast and browser opening."""
+from __future__ import annotations
+
+import html
+import sys
+import webbrowser
+
+import requests
+
+
+def telegram_send(token: str, chat_id: str, text_html: str, url: str | None = None,
+                  button: str = "예약 페이지 열기") -> None:
+    if not token or not chat_id:
+        return
+    payload = {"chat_id": chat_id, "text": text_html, "parse_mode": "HTML",
+               "disable_web_page_preview": True}
+    if url:
+        payload["reply_markup"] = {"inline_keyboard": [[{"text": button, "url": url}]]}
+    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=20)
+    data = r.json()
+    if not data.get("ok"):
+        # retry without the button (some redirect URLs are rejected by Telegram)
+        if url:
+            payload.pop("reply_markup", None)
+            payload["text"] = text_html + f"\n\n{html.escape(url)}"
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=20)
+            data = r.json()
+        if not data.get("ok"):
+            raise RuntimeError(data.get("description", "텔레그램 전송 실패"))
+
+
+def telegram_find_chat_id(token: str) -> str | None:
+    """User sends any message to the bot first; returns the latest chat id."""
+    r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", timeout=20)
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("description", "봇 토큰 확인 실패"))
+    for upd in reversed(data.get("result", [])):
+        msg = upd.get("message") or upd.get("channel_post") or {}
+        chat = msg.get("chat") or {}
+        if chat.get("id") is not None:
+            return str(chat["id"])
+    return None
+
+
+def toast(title: str, message: str, url: str | None = None, icon_path: str | None = None) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        from winotify import Notification, audio
+    except ImportError:
+        return
+    n = Notification(app_id="FAREHUNT", title=title, msg=message[:250],
+                     icon=icon_path or "", launch=url or "")
+    if url:
+        n.add_actions(label="예약 페이지 열기", launch=url)
+    n.set_audio(audio.Default, loop=False)
+    n.show()
+
+
+def open_url(url: str) -> None:
+    if url:
+        webbrowser.open(url, new=2)

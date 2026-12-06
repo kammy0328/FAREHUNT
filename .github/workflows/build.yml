@@ -1,0 +1,58 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Unit tests
+        run: python -m pytest -q
+
+      - name: Build exe
+        run: >
+          pyinstaller FAREHUNT.py --onefile --windowed --name FAREHUNT
+          --icon assets/icon.ico
+          --add-data "assets;assets"
+          --collect-data customtkinter
+          --hidden-import pystray._win32
+          --hidden-import winotify
+          --noconfirm
+
+      - name: Self-test built exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\FAREHUNT.exe -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = python -c "from farehunt.config import VERSION; print(VERSION)"
+          "tag=v$v.${{ github.run_number }}" >> $env:GITHUB_OUTPUT
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: FAREHUNT ${{ steps.ver.outputs.tag }}
+          files: dist/FAREHUNT.exe
+          make_latest: true

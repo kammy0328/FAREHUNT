@@ -1,0 +1,841 @@
+"""FAREHUNT desktop UI (CustomTkinter, dark)."""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import queue
+import sys
+import threading
+import time
+import webbrowser
+
+import customtkinter as ctk
+
+from . import notify
+from .config import APP_NAME, DB_PATH, SERPAPI_FREE, VERSION, Settings, estimate_monthly, new_watch
+from .db import DB
+from .engine import Engine, fmt
+from .scheduler import SALES_ID, Scheduler
+from .sources import google as google_src
+
+BG = "#0d0f13"
+PANEL = "#14171d"
+CARD = "#1a1e26"
+CARD_HI = "#222733"
+LINE = "#2a303c"
+TEXT = "#e8eaef"
+MUTED = "#8a91a0"
+ACCENT = "#ff6a3d"
+ACCENT_HI = "#ff8559"
+GOOD = "#3ecf8e"
+WARN = "#f5b041"
+BAD = "#ef5350"
+TIER_COLOR = {"mega": ACCENT, "deal": GOOD, "sale": "#5aa9ff"}
+TIER_NAME = {"mega": "역대급", "deal": "특가", "sale": "공지"}
+
+
+def resource(rel: str) -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.join(base, rel)
+
+
+def font(size=13, weight="normal"):
+    fam = "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR"
+    return ctk.CTkFont(family=fam, size=size, weight=weight)
+
+
+def ago(ts):
+    if not ts:
+        return "아직 없음"
+    s = time.time() - ts
+    if s < 60:
+        return "방금"
+    if s < 3600:
+        return f"{int(s // 60)}분 전"
+    if s < 86400:
+        return f"{int(s // 3600)}시간 전"
+    return f"{int(s // 86400)}일 전"
+
+
+def set_autostart(enable: bool):
+    if sys.platform != "win32":
+        return
+    import winreg
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                         winreg.KEY_SET_VALUE)
+    try:
+        if enable:
+            exe = sys.executable if getattr(sys, "frozen", False) else f'{sys.executable} "{os.path.abspath(sys.argv[0])}"'
+            cmd = f'"{exe}" --minimized' if getattr(sys, "frozen", False) else f"{exe} --minimized"
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+    finally:
+        winreg.CloseKey(key)
+
+
+def autostart_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run")
+        winreg.QueryValueEx(key, APP_NAME)
+        return True
+    except OSError:
+        return False
+
+
+# ====================================================================== widgets
+class Btn(ctk.CTkButton):
+    def __init__(self, master, text, command=None, kind="ghost", width=90, **kw):
+        styles = {
+            "primary": dict(fg_color=ACCENT, hover_color=ACCENT_HI, text_color="#fff"),
+            "ghost": dict(fg_color=CARD_HI, hover_color=LINE, text_color=TEXT),
+            "danger": dict(fg_color="transparent", hover_color="#3a1f22", text_color=BAD),
+        }
+        super().__init__(master, text=text, command=command, width=width, height=32, corner_radius=8,
+                         font=font(12, "bold"), **styles[kind], **kw)
+
+
+def label(master, text, size=13, color=TEXT, weight="normal", **kw):
+    return ctk.CTkLabel(master, text=text, font=font(size, weight), text_color=color, **kw)
+
+
+def entry(master, value="", width=200, placeholder="", show=None):
+    e = ctk.CTkEntry(master, width=width, height=34, corner_radius=8, fg_color=PANEL, border_color=LINE,
+                     text_color=TEXT, placeholder_text=placeholder, font=font(12), show=show)
+    if value not in (None, ""):
+        e.insert(0, str(value))
+    return e
+
+
+# ====================================================================== watch editor
+class WatchEditor(ctk.CTkToplevel):
+    def __init__(self, app, watch: dict):
+        super().__init__(app)
+        self.app, self.w = app, dict(watch)
+        self.title("감시 편집")
+        self.geometry("560x780")
+        self.configure(fg_color=BG)
+        self.transient(app)
+        self.after(50, self.grab_set)
+
+        body = ctk.CTkScrollableFrame(self, fg_color=BG)
+        body.pack(fill="both", expand=True, padx=18, pady=(18, 0))
+        self.body = body
+        w = self.w
+
+        def row(title, widget_factory, hint=None):
+            f = ctk.CTkFrame(body, fg_color="transparent")
+            f.pack(fill="x", pady=6)
+            label(f, title, 12, MUTED).pack(anchor="w")
+            wd = widget_factory(f)
+            wd.pack(anchor="w", pady=(3, 0))
+            if hint:
+                label(f, hint, 11, MUTED).pack(anchor="w")
+            return wd
+
+        self.e_name = row("이름", lambda f: entry(f, w["name"], 480))
+        f = ctk.CTkFrame(body, fg_color="transparent")
+        f.pack(fill="x", pady=6)
+        label(f, "출발 / 도착 (공항 또는 도시 코드, 예: OSA, SEL, KIX, ICN)", 12, MUTED).pack(anchor="w")
+        rr = ctk.CTkFrame(f, fg_color="transparent")
+        rr.pack(anchor="w", pady=(3, 0))
+        self.e_from = entry(rr, w["origin"], 120)
+        self.e_from.pack(side="left")
+        label(rr, "  →  ", 14, MUTED).pack(side="left")
+        self.e_to = entry(rr, w["destination"], 120)
+        self.e_to.pack(side="left")
+
+        self.mode = ctk.StringVar(value="상시 감시" if w["mode"] == "flex" else "날짜 지정")
+        row("방식", lambda f: ctk.CTkSegmentedButton(
+            f, values=["날짜 지정", "상시 감시"], variable=self.mode, command=lambda _: self._toggle_mode(),
+            font=font(12, "bold"), selected_color=ACCENT, selected_hover_color=ACCENT_HI,
+            unselected_color=CARD_HI, unselected_hover_color=LINE))
+
+        self.fixed_box = ctk.CTkFrame(body, fg_color=CARD, corner_radius=10)
+        label(self.fixed_box, "날짜 (한 줄에 하나, 편도는 귀국일 생략)", 12, MUTED).pack(anchor="w", padx=12, pady=(10, 2))
+        self.t_dates = ctk.CTkTextbox(self.fixed_box, height=90, fg_color=PANEL, border_color=LINE, border_width=1,
+                                      font=font(12), text_color=TEXT)
+        self.t_dates.pack(fill="x", padx=12, pady=(0, 4))
+        self.t_dates.insert("1.0", "\n".join(f"{p[0]} ~ {p[1]}" if len(p) > 1 and p[1] else p[0]
+                                             for p in w.get("date_pairs", [])))
+        label(self.fixed_box, "예: 2027-02-07 ~ 2027-02-11", 11, MUTED).pack(anchor="w", padx=12, pady=(0, 10))
+
+        self.flex_box = ctk.CTkFrame(body, fg_color=CARD, corner_radius=10)
+        fr = ctk.CTkFrame(self.flex_box, fg_color="transparent")
+        fr.pack(fill="x", padx=12, pady=10)
+        label(fr, "앞으로", 12).pack(side="left")
+        self.e_days = entry(fr, w["flex_days_ahead"], 60)
+        self.e_days.pack(side="left", padx=6)
+        label(fr, "일 출발 · 여행", 12).pack(side="left")
+        self.e_tmin = entry(fr, w["flex_trip_min"], 44)
+        self.e_tmin.pack(side="left", padx=6)
+        label(fr, "~", 12).pack(side="left")
+        self.e_tmax = entry(fr, w["flex_trip_max"], 44)
+        self.e_tmax.pack(side="left", padx=6)
+        label(fr, "일", 12).pack(side="left")
+        self.mode_anchor = ctk.CTkFrame(body, fg_color="transparent", height=1)
+        self.mode_anchor.pack(fill="x")
+
+        f = ctk.CTkFrame(body, fg_color="transparent")
+        f.pack(fill="x", pady=6)
+        label(f, "조건", 12, MUTED).pack(anchor="w")
+        g = ctk.CTkFrame(f, fg_color="transparent")
+        g.pack(anchor="w", pady=(3, 0))
+        label(g, "성인", 12).grid(row=0, column=0, sticky="w")
+        self.e_adults = entry(g, w["adults"], 50)
+        self.e_adults.grid(row=0, column=1, padx=(6, 18))
+        label(g, "가는 편", 12).grid(row=0, column=2, sticky="w")
+        self.e_oh = entry(g, w["outbound_after_hour"] if w["outbound_after_hour"] is not None else "", 50, "-")
+        self.e_oh.grid(row=0, column=3, padx=6)
+        label(g, "시 이후", 12).grid(row=0, column=4, sticky="w", padx=(0, 18))
+        label(g, "오는 편", 12).grid(row=1, column=2, sticky="w", pady=(6, 0))
+        self.e_rh = entry(g, w["return_after_hour"] if w["return_after_hour"] is not None else "", 50, "-")
+        self.e_rh.grid(row=1, column=3, padx=6, pady=(6, 0))
+        label(g, "시 이후", 12).grid(row=1, column=4, sticky="w", pady=(6, 0))
+        self.v_nonstop = ctk.BooleanVar(value=w["nonstop_only"])
+        ctk.CTkCheckBox(g, text="직항만", variable=self.v_nonstop, font=font(12), fg_color=ACCENT,
+                        hover_color=ACCENT_HI).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        f = ctk.CTkFrame(body, fg_color="transparent")
+        f.pack(fill="x", pady=6)
+        label(f, "알림 기준", 12, MUTED).pack(anchor="w")
+        g = ctk.CTkFrame(f, fg_color="transparent")
+        g.pack(anchor="w", pady=(3, 0))
+        label(g, "특가: 평소보다", 12).grid(row=0, column=0, sticky="w")
+        self.e_deal = entry(g, w["deal_pct"], 50)
+        self.e_deal.grid(row=0, column=1, padx=6)
+        label(g, "% 이상 쌀 때", 12).grid(row=0, column=2, sticky="w")
+        label(g, "역대급: 평소보다", 12).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.e_mega = entry(g, w["mega_pct"], 50)
+        self.e_mega.grid(row=1, column=1, padx=6, pady=(6, 0))
+        label(g, "% 이상 + 최저가 갱신", 12).grid(row=1, column=2, sticky="w", pady=(6, 0))
+        label(g, "목표가 (원, 0=끔)", 12).grid(row=2, column=0, sticky="w", pady=(6, 0))
+        self.e_target = entry(g, w.get("target_price") or 0, 110)
+        self.e_target.grid(row=2, column=1, columnspan=2, sticky="w", padx=6, pady=(6, 0))
+
+        f = ctk.CTkFrame(body, fg_color="transparent")
+        f.pack(fill="x", pady=6)
+        label(f, "조회 사이트", 12, MUTED).pack(anchor="w")
+        g = ctk.CTkFrame(f, fg_color="transparent")
+        g.pack(anchor="w", pady=(3, 0))
+        src = w.get("sources", {})
+        self.v_src = {}
+        for i, (k, t) in enumerate([("skyscanner", "스카이스캐너 (트립닷컴·익스피디아 등 포함)"),
+                                     ("google", "구글 항공편"), ("naver", "네이버 항공권 (베타)")]):
+            v = ctk.BooleanVar(value=bool(src.get(k)))
+            v.trace_add("write", lambda *_: self._update_cost())
+            self.v_src[k] = v
+            ctk.CTkCheckBox(g, text=t, variable=v, font=font(12), fg_color=ACCENT,
+                            hover_color=ACCENT_HI).grid(row=i, column=0, sticky="w", pady=2)
+
+        f = ctk.CTkFrame(body, fg_color="transparent")
+        f.pack(fill="x", pady=6)
+        g = ctk.CTkFrame(f, fg_color="transparent")
+        g.pack(anchor="w")
+        label(g, "확인 주기", 12).pack(side="left")
+        self.e_int = entry(g, w["interval_hours"], 60)
+        self.e_int.pack(side="left", padx=6)
+        label(g, "시간마다", 12).pack(side="left")
+        for e in (self.e_int, self.e_days):
+            e.bind("<KeyRelease>", lambda _e: self._update_cost())
+        self.t_dates.bind("<KeyRelease>", lambda _e: self._update_cost())
+        self.v_open = ctk.BooleanVar(value=w.get("auto_open_on_mega", True))
+        ctk.CTkCheckBox(f, text="역대급 특가면 예약 페이지 자동으로 열기", variable=self.v_open, font=font(12),
+                        fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(8, 0))
+        self.l_cost = label(f, "", 11, MUTED, justify="left")
+        self.l_cost.pack(anchor="w", pady=(8, 0))
+
+        self.e_note = row("메모", lambda f: entry(f, w.get("note", ""), 480))
+
+        bar = ctk.CTkFrame(self, fg_color=BG)
+        bar.pack(fill="x", padx=18, pady=14)
+        self.l_err = label(bar, "", 12, BAD)
+        self.l_err.pack(side="left")
+        Btn(bar, "저장", self._save, "primary").pack(side="right")
+        Btn(bar, "취소", self.destroy).pack(side="right", padx=8)
+        self._toggle_mode()
+
+    def _toggle_mode(self):
+        flex = self.mode.get() == "상시 감시"
+        self.fixed_box.pack_forget()
+        self.flex_box.pack_forget()
+        (self.flex_box if flex else self.fixed_box).pack(fill="x", pady=6, before=self.mode_anchor)
+        self._update_cost()
+
+    def _collect(self, strict=False):
+        def num(e, cast=int, allow_blank=False, default=0):
+            t = e.get().strip().replace(",", "")
+            if t in ("", "-"):
+                if allow_blank:
+                    return None
+                if strict:
+                    raise ValueError("빈 칸이 있어요")
+                return default
+            return cast(t)
+
+        w = dict(self.w)
+        w["name"] = self.e_name.get().strip() or "감시"
+        w["origin"] = self.e_from.get().strip().upper()
+        w["destination"] = self.e_to.get().strip().upper()
+        w["mode"] = "flex" if self.mode.get() == "상시 감시" else "fixed"
+        pairs = []
+        for ln in self.t_dates.get("1.0", "end").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            parts = [p.strip() for p in ln.replace("~", " ").split() if p.strip()]
+            for p in parts:
+                dt.date.fromisoformat(p)
+            pairs.append([parts[0], parts[1] if len(parts) > 1 else ""])
+        w["date_pairs"] = pairs
+        w["flex_days_ahead"] = num(self.e_days, default=90)
+        w["flex_trip_min"] = num(self.e_tmin, default=3)
+        w["flex_trip_max"] = num(self.e_tmax, default=6)
+        w["adults"] = num(self.e_adults, default=1)
+        w["outbound_after_hour"] = num(self.e_oh, allow_blank=True)
+        w["return_after_hour"] = num(self.e_rh, allow_blank=True)
+        w["nonstop_only"] = self.v_nonstop.get()
+        w["deal_pct"] = num(self.e_deal, float, default=15)
+        w["mega_pct"] = num(self.e_mega, float, default=30)
+        w["target_price"] = num(self.e_target, default=0)
+        w["sources"] = {k: v.get() for k, v in self.v_src.items()}
+        w["interval_hours"] = num(self.e_int, float, default=12)
+        w["auto_open_on_mega"] = self.v_open.get()
+        w["note"] = self.e_note.get().strip()
+        return w
+
+    def _update_cost(self):
+        try:
+            w = self._collect()
+        except Exception:
+            return
+        c = estimate_monthly(w)
+        txt = f"예상 월 사용량 · 구글 {c['google']}회 / 무료 {SERPAPI_FREE}회 · Apify 약 ${c['apify_usd']:.2f} (매달 무료 $5)"
+        self.l_cost.configure(text=txt, text_color=WARN if c["google"] > SERPAPI_FREE or c["apify_usd"] > 5 else MUTED)
+
+    def _save(self):
+        try:
+            w = self._collect(strict=False)
+            if len(w["origin"]) != 3 or len(w["destination"]) != 3:
+                raise ValueError("출발/도착은 3글자 코드로 입력해 주세요")
+            if w["mode"] == "fixed" and not w["date_pairs"]:
+                raise ValueError("날짜를 하나 이상 입력해 주세요")
+            if w["flex_trip_min"] > w["flex_trip_max"]:
+                raise ValueError("여행 일수 범위를 확인해 주세요")
+            for h in (w["outbound_after_hour"], w["return_after_hour"]):
+                if h is not None and not 0 <= h <= 23:
+                    raise ValueError("시간은 0~23 사이로 입력해 주세요")
+            if not any(w["sources"].values()):
+                raise ValueError("조회 사이트를 하나 이상 켜 주세요")
+        except ValueError as e:
+            msg = str(e)
+            if "isoformat" in msg or "Invalid" in msg:
+                msg = "날짜 형식은 2027-02-07 처럼 입력해 주세요"
+            self.l_err.configure(text=msg)
+            return
+        old = next((x for x in self.app.s.watches() if x["id"] == w["id"]), None)
+        if old and (old["origin"], old["destination"], old["flex_days_ahead"]) != (w["origin"], w["destination"], w["flex_days_ahead"]):
+            self.app.db.clear_calendar(w["id"])
+        self.app.s.upsert_watch(w)
+        self.app.refresh_all()
+        self.destroy()
+
+
+# ====================================================================== pages
+class WatchesPage(ctk.CTkFrame):
+    def __init__(self, app):
+        super().__init__(app.main, fg_color=BG)
+        self.app = app
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=28, pady=(26, 6))
+        label(head, "감시 목록", 22, weight="bold").pack(side="left")
+        Btn(head, "+ 감시 추가", self.add, "primary", width=110).pack(side="right")
+        Btn(head, "전체 지금 확인", self.check_all, width=120).pack(side="right", padx=8)
+        self.l_usage = label(self, "", 12, MUTED)
+        self.l_usage.pack(anchor="w", padx=28)
+        self.list = ctk.CTkScrollableFrame(self, fg_color=BG)
+        self.list.pack(fill="both", expand=True, padx=18, pady=10)
+        self.cards = {}
+
+    def add(self):
+        WatchEditor(self.app, new_watch())
+
+    def check_all(self):
+        for w in self.app.s.watches():
+            if w["enabled"]:
+                self.app.sched.run_now(w["id"])
+        self.app.toast_status("전체 확인을 대기열에 넣었어요")
+
+    def refresh(self):
+        for c in self.list.winfo_children():
+            c.destroy()
+        ws = self.app.s.watches()
+        tot_g = sum(estimate_monthly(w)["google"] for w in ws if w["enabled"])
+        tot_a = sum(estimate_monthly(w)["apify_usd"] for w in ws if w["enabled"])
+        self.l_usage.configure(
+            text=f"켜진 감시 기준 예상 월 사용량 · 구글 {tot_g}회 (무료 {SERPAPI_FREE}) · Apify ${tot_a:.2f} (무료 $5)",
+            text_color=WARN if tot_g > SERPAPI_FREE or tot_a > 5 else MUTED)
+        if not ws:
+            label(self.list, "감시가 없어요. 오른쪽 위 '+ 감시 추가'를 눌러 주세요.", 13, MUTED).pack(pady=40)
+        for w in ws:
+            self._card(w)
+
+    def _card(self, w):
+        db = self.app.db
+        running = self.app.sched.running_id == w["id"]
+        c = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=12, border_width=1,
+                         border_color=ACCENT if running else CARD)
+        c.pack(fill="x", padx=10, pady=7)
+        top = ctk.CTkFrame(c, fg_color="transparent")
+        top.pack(fill="x", padx=16, pady=(14, 2))
+        sw = ctk.CTkSwitch(top, text="", width=40, progress_color=ACCENT,
+                           command=lambda: self._toggle(w))
+        if w["enabled"]:
+            sw.select()
+        sw.pack(side="left")
+        label(top, w["name"], 15, weight="bold").pack(side="left", padx=(4, 10))
+        mode = "상시" if w["mode"] == "flex" else "날짜 지정"
+        label(top, f"{w['origin']} → {w['destination']} · {mode} · {w['interval_hours']:g}시간마다", 12, MUTED).pack(side="left")
+
+        best = db.latest_best(w["id"])
+        mid = ctk.CTkFrame(c, fg_color="transparent")
+        mid.pack(fill="x", padx=16, pady=2)
+        if best:
+            label(mid, fmt(best["price"]), 20, ACCENT if running else TEXT, "bold").pack(side="left")
+            dates = f"{best['depart']} ~ {best['ret']}" if best["ret"] else (best["depart"] or "")
+            label(mid, f"  {dates} · {ago(best['ts'])}", 12, MUTED).pack(side="left")
+        else:
+            label(mid, "아직 확인 전", 14, MUTED).pack(side="left")
+        if running:
+            label(mid, "확인 중…", 12, ACCENT).pack(side="left", padx=10)
+
+        logs = [l for l in db.recent_logs(60) if l["watch_id"] == w["id"]][:1]
+        if logs:
+            l0 = logs[0]
+            col = {"error": BAD, "warn": WARN}.get(l0["level"], MUTED)
+            label(c, l0["message"].splitlines()[0][:150], 11, col, wraplength=820, justify="left").pack(
+                anchor="w", padx=16, pady=(2, 0))
+        if w.get("note"):
+            label(c, w["note"], 11, MUTED).pack(anchor="w", padx=16)
+
+        bar = ctk.CTkFrame(c, fg_color="transparent")
+        bar.pack(fill="x", padx=12, pady=(8, 12))
+        Btn(bar, "지금 확인", lambda: self._run(w)).pack(side="left", padx=4)
+        Btn(bar, "편집", lambda: WatchEditor(self.app, w)).pack(side="left", padx=4)
+        if best and best.get("url"):
+            Btn(bar, "최근 최저가 열기", lambda: webbrowser.open(best["url"]), width=130).pack(side="left", padx=4)
+        Btn(bar, "삭제", lambda: self._delete(w), "danger", width=60).pack(side="right", padx=4)
+
+    def _toggle(self, w):
+        w["enabled"] = not w["enabled"]
+        self.app.s.upsert_watch(w)
+        self.refresh()
+
+    def _run(self, w):
+        self.app.sched.run_now(w["id"])
+        self.app.toast_status(f"'{w['name']}' 확인을 시작해요")
+
+    def _delete(self, w):
+        d = ctk.CTkInputDialog(text=f"'{w['name']}' 감시를 삭제할까요?\n삭제하려면 '삭제'라고 입력하세요.", title="삭제 확인")
+        if (d.get_input() or "").strip() == "삭제":
+            self.app.s.delete_watch(w["id"])
+            self.refresh()
+
+
+class SalesPage(ctk.CTkFrame):
+    def __init__(self, app):
+        super().__init__(app.main, fg_color=BG)
+        self.app = app
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=28, pady=(26, 6))
+        label(head, "특가 공지 페이지", 22, weight="bold").pack(side="left")
+        Btn(head, "지금 확인", lambda: (app.sched.run_now(SALES_ID), app.toast_status("특가 페이지 확인 중")),
+            "primary").pack(side="right")
+        label(self, "항공사·여행사 특가 페이지에 '특가/세일' 같은 새 문구가 올라오면 알려드려요. 첫 확인은 현재 상태만 기록해요.",
+              12, MUTED).pack(anchor="w", padx=28)
+
+        add = ctk.CTkFrame(self, fg_color=CARD, corner_radius=12)
+        add.pack(fill="x", padx=28, pady=12)
+        self.e_name = entry(add, "", 180, "이름 (예: 제주항공 이벤트)")
+        self.e_name.pack(side="left", padx=(14, 6), pady=12)
+        self.e_url = entry(add, "", 420, "https://...")
+        self.e_url.pack(side="left", padx=6)
+        Btn(add, "추가", self._add, "primary", width=70).pack(side="left", padx=6)
+
+        kw = ctk.CTkFrame(self, fg_color="transparent")
+        kw.pack(fill="x", padx=28)
+        label(kw, "키워드", 12, MUTED).pack(side="left")
+        self.e_kw = entry(kw, ", ".join(app.s.get("sale_keywords") or []), 360)
+        self.e_kw.pack(side="left", padx=8)
+        label(kw, "주기", 12, MUTED).pack(side="left", padx=(12, 0))
+        self.e_int = entry(kw, app.s.get("sale_interval_hours"), 50)
+        self.e_int.pack(side="left", padx=6)
+        label(kw, "시간", 12, MUTED).pack(side="left")
+        Btn(kw, "저장", self._save_kw, width=60).pack(side="left", padx=10)
+
+        self.list = ctk.CTkScrollableFrame(self, fg_color=BG)
+        self.list.pack(fill="both", expand=True, padx=18, pady=10)
+
+    def _add(self):
+        url = self.e_url.get().strip()
+        if not url.startswith("http"):
+            self.app.toast_status("주소는 http로 시작해야 해요", BAD)
+            return
+        pages = self.app.s.get("sale_pages") or []
+        pages.append({"name": self.e_name.get().strip() or url, "url": url, "enabled": True})
+        self.app.s.set("sale_pages", pages)
+        self.e_name.delete(0, "end")
+        self.e_url.delete(0, "end")
+        self.refresh()
+
+    def _save_kw(self):
+        kws = [k.strip() for k in self.e_kw.get().split(",") if k.strip()]
+        self.app.s.set("sale_keywords", kws)
+        try:
+            self.app.s.set("sale_interval_hours", max(float(self.e_int.get()), 0.5))
+        except ValueError:
+            pass
+        self.app.toast_status("저장했어요")
+
+    def refresh(self):
+        for c in self.list.winfo_children():
+            c.destroy()
+        pages = self.app.s.get("sale_pages") or []
+        for i, p in enumerate(pages):
+            c = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=10)
+            c.pack(fill="x", padx=10, pady=5)
+            sw = ctk.CTkSwitch(c, text="", width=40, progress_color=ACCENT, command=lambda i=i: self._toggle(i))
+            if p.get("enabled", True):
+                sw.select()
+            sw.pack(side="left", padx=(12, 4), pady=12)
+            label(c, p["name"], 13, weight="bold").pack(side="left", padx=4)
+            label(c, p["url"][:70], 11, MUTED).pack(side="left", padx=8)
+            Btn(c, "삭제", lambda i=i: self._del(i), "danger", width=56).pack(side="right", padx=8)
+            Btn(c, "열기", lambda u=p["url"]: webbrowser.open(u), width=56).pack(side="right")
+
+    def _toggle(self, i):
+        pages = self.app.s.get("sale_pages")
+        pages[i]["enabled"] = not pages[i].get("enabled", True)
+        self.app.s.set("sale_pages", pages)
+
+    def _del(self, i):
+        pages = self.app.s.get("sale_pages")
+        pages.pop(i)
+        self.app.s.set("sale_pages", pages)
+        self.refresh()
+
+
+class AlertsPage(ctk.CTkFrame):
+    def __init__(self, app):
+        super().__init__(app.main, fg_color=BG)
+        self.app = app
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=28, pady=(26, 6))
+        label(head, "알림 기록", 22, weight="bold").pack(side="left")
+        self.tab = ctk.CTkSegmentedButton(head, values=["알림", "작업 로그"], command=lambda _: self.refresh(),
+                                          font=font(12, "bold"), selected_color=ACCENT,
+                                          selected_hover_color=ACCENT_HI, unselected_color=CARD_HI)
+        self.tab.set("알림")
+        self.tab.pack(side="right")
+        self.list = ctk.CTkScrollableFrame(self, fg_color=BG)
+        self.list.pack(fill="both", expand=True, padx=18, pady=10)
+
+    def refresh(self):
+        for c in self.list.winfo_children():
+            c.destroy()
+        names = {w["id"]: w["name"] for w in self.app.s.watches()}
+        names[SALES_ID] = "특가 공지"
+        if self.tab.get() == "알림":
+            rows = self.app.db.recent_alerts(150)
+            if not rows:
+                label(self.list, "아직 알림이 없어요.", 13, MUTED).pack(pady=40)
+            for a in rows:
+                c = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=10)
+                c.pack(fill="x", padx=10, pady=4)
+                col = TIER_COLOR.get(a["tier"], MUTED)
+                ctk.CTkLabel(c, text=TIER_NAME.get(a["tier"], a["tier"]), font=font(11, "bold"), text_color="#fff",
+                             fg_color=col, corner_radius=6, width=56).pack(side="left", padx=12, pady=12)
+                label(c, a["title"] or "", 13, weight="bold").pack(side="left")
+                label(c, dt.datetime.fromtimestamp(a["ts"]).strftime("%m/%d %H:%M"), 11, MUTED).pack(side="left", padx=10)
+                if a.get("url"):
+                    Btn(c, "열기", lambda u=a["url"]: webbrowser.open(u), width=56).pack(side="right", padx=10)
+        else:
+            box = ctk.CTkTextbox(self.list, height=600, fg_color=PANEL, font=font(11), text_color=TEXT)
+            box.pack(fill="both", expand=True, padx=10)
+            for l in self.app.db.recent_logs(300):
+                t = dt.datetime.fromtimestamp(l["ts"]).strftime("%m/%d %H:%M")
+                box.insert("end", f"[{t}] {l['level'].upper():5} {names.get(l['watch_id'], '-')}: {l['message']}\n")
+            box.configure(state="disabled")
+
+
+class SettingsPage(ctk.CTkFrame):
+    def __init__(self, app):
+        super().__init__(app.main, fg_color=BG)
+        self.app = app
+        s = app.s
+        body = ctk.CTkScrollableFrame(self, fg_color=BG)
+        body.pack(fill="both", expand=True, padx=18, pady=(20, 0))
+        label(body, "설정", 22, weight="bold").pack(anchor="w", padx=10, pady=(6, 10))
+
+        def section(title, desc):
+            c = ctk.CTkFrame(body, fg_color=CARD, corner_radius=12)
+            c.pack(fill="x", padx=10, pady=8)
+            label(c, title, 14, weight="bold").pack(anchor="w", padx=16, pady=(14, 0))
+            label(c, desc, 11, MUTED, wraplength=760, justify="left").pack(anchor="w", padx=16, pady=(2, 8))
+            return c
+
+        def line(parent, title, widget, *buttons):
+            f = ctk.CTkFrame(parent, fg_color="transparent")
+            f.pack(fill="x", padx=16, pady=(0, 10))
+            label(f, title, 12, MUTED, width=120, anchor="w").pack(side="left")
+            widget(f).pack(side="left")
+            for b in buttons:
+                b(f).pack(side="left", padx=6)
+
+        c = section("스카이스캐너 (Apify)", "apify.com 가입 → Settings → API & Integrations 에서 토큰 복사. "
+                    "매달 무료 사용량 $5가 주어지고, 기본 감시 2개는 그 안에서 돌아가도록 맞춰져 있어요.")
+        line(c, "API 토큰", lambda f: setattr(self, "e_apify", entry(f, s.get("apify_token"), 420, show="•")) or self.e_apify)
+        line(c, "Actor", lambda f: setattr(self, "e_actor", entry(f, s.get("apify_actor"), 300)) or self.e_actor)
+
+        c = section("구글 항공편 (SerpApi)", "serpapi.com 무료 가입 → Dashboard 에서 API Key 복사. 무료 월 250회.")
+        line(c, "API 키", lambda f: setattr(self, "e_serp", entry(f, s.get("serpapi_key"), 420, show="•")) or self.e_serp,
+             lambda f: Btn(f, "남은 횟수 확인", self._serp_check, width=120))
+
+        c = section("텔레그램 알림", "1) 텔레그램에서 @BotFather → /newbot 으로 봇을 만들고 토큰 복사  "
+                    "2) 만든 봇에게 아무 메시지나 보내기  3) 아래 'Chat ID 찾기' 클릭")
+        line(c, "봇 토큰", lambda f: setattr(self, "e_tg", entry(f, s.get("telegram_token"), 420, show="•")) or self.e_tg)
+        line(c, "Chat ID", lambda f: setattr(self, "e_chat", entry(f, s.get("telegram_chat_id"), 200)) or self.e_chat,
+             lambda f: Btn(f, "Chat ID 찾기", self._find_chat, width=110),
+             lambda f: Btn(f, "테스트 전송", self._test_tg, width=100))
+
+        c = section("앱", f"버전 {VERSION} · 데이터 위치 {DB_PATH.parent}")
+        self.v_toast = ctk.BooleanVar(value=s.get("toast", True))
+        self.v_auto = ctk.BooleanVar(value=autostart_enabled())
+        self.v_min = ctk.BooleanVar(value=s.get("start_minimized", False))
+        for v, t in ((self.v_toast, "윈도우 알림 띄우기"), (self.v_auto, "윈도우 시작할 때 자동 실행 (트레이로)"),
+                     (self.v_min, "실행하면 트레이로 바로 숨기기")):
+            ctk.CTkCheckBox(c, text=t, variable=v, font=font(12), fg_color=ACCENT,
+                            hover_color=ACCENT_HI).pack(anchor="w", padx=16, pady=(0, 10))
+
+        bar = ctk.CTkFrame(self, fg_color=BG)
+        bar.pack(fill="x", padx=28, pady=14)
+        self.l_msg = label(bar, "", 12, MUTED)
+        self.l_msg.pack(side="left")
+        Btn(bar, "저장", self._save, "primary").pack(side="right")
+
+    def _msg(self, t, color=MUTED):
+        self.l_msg.configure(text=t, text_color=color)
+
+    def _save(self):
+        s = self.app.s
+        s.set("apify_token", self.e_apify.get().strip())
+        s.set("apify_actor", self.e_actor.get().strip() or "topapi~skyscanner-scraper")
+        s.set("serpapi_key", self.e_serp.get().strip())
+        s.set("telegram_token", self.e_tg.get().strip())
+        s.set("telegram_chat_id", self.e_chat.get().strip())
+        s.set("toast", self.v_toast.get())
+        s.set("start_minimized", self.v_min.get())
+        try:
+            set_autostart(self.v_auto.get())
+        except Exception as e:
+            self._msg(f"자동 실행 설정 실패: {e}", BAD)
+            return
+        self._msg("저장했어요", GOOD)
+
+    def _bg(self, fn, ok, fail="실패"):
+        def run():
+            try:
+                r = fn()
+                self.after(0, lambda: self._msg(ok(r), GOOD))
+            except Exception as e:
+                self.after(0, lambda: self._msg(f"{fail}: {e}", BAD))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _serp_check(self):
+        key = self.e_serp.get().strip()
+        self._bg(lambda: google_src.account_info(key),
+                 lambda d: f"이번 달 남은 검색 {d.get('total_searches_left', '?')}회", "SerpApi 확인 실패")
+
+    def _find_chat(self):
+        tok = self.e_tg.get().strip()
+
+        def ok(cid):
+            if not cid:
+                return "봇에게 먼저 아무 메시지나 보낸 뒤 다시 눌러 주세요"
+            self.e_chat.delete(0, "end")
+            self.e_chat.insert(0, cid)
+            return f"Chat ID {cid} 찾았어요. 저장을 눌러 주세요"
+        self._bg(lambda: notify.telegram_find_chat_id(tok), ok, "텔레그램 확인 실패")
+
+    def _test_tg(self):
+        tok, cid = self.e_tg.get().strip(), self.e_chat.get().strip()
+        self._bg(lambda: notify.telegram_send(tok, cid, "✈️ <b>FAREHUNT</b> 연결 완료!\n특가가 뜨면 여기로 알려드릴게요.",
+                                              "https://www.google.com/travel/flights", "예약 링크 버튼 예시"),
+                 lambda _: "테스트 메시지를 보냈어요", "전송 실패")
+
+
+# ====================================================================== app
+class App(ctk.CTk):
+    def __init__(self, minimized=False):
+        ctk.set_appearance_mode("dark")
+        super().__init__(fg_color=BG)
+        self.title(f"{APP_NAME}  ·  항공권 특가 감시")
+        self.geometry("1080x720")
+        self.minsize(900, 600)
+        try:
+            self.iconbitmap(resource("assets/icon.ico"))
+        except Exception:
+            pass
+
+        self.s = Settings()
+        self.db = DB(DB_PATH)
+        self.events: queue.Queue = queue.Queue()
+        self.engine = Engine(self.s, self.db, on_event=lambda k, d: self.events.put((k, d)),
+                             icon_path=resource("assets/icon.png"))
+        self.sched = Scheduler(self.s, self.db, self.engine)
+
+        side = ctk.CTkFrame(self, fg_color=PANEL, width=210, corner_radius=0)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        label(side, "FAREHUNT", 22, ACCENT, "bold").pack(anchor="w", padx=22, pady=(26, 0))
+        label(side, "항공권 특가 감시", 12, MUTED).pack(anchor="w", padx=22, pady=(0, 24))
+        self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.main.pack(side="left", fill="both", expand=True)
+
+        self.pages = {"감시 목록": WatchesPage(self), "특가 공지": SalesPage(self),
+                      "알림 기록": AlertsPage(self), "설정": SettingsPage(self)}
+        self.nav = {}
+        for name in self.pages:
+            b = ctk.CTkButton(side, text=name, anchor="w", height=40, corner_radius=8, font=font(13, "bold"),
+                              fg_color="transparent", hover_color=CARD, text_color=MUTED,
+                              command=lambda n=name: self.show(n))
+            b.pack(fill="x", padx=12, pady=2)
+            self.nav[name] = b
+
+        bottom = ctk.CTkFrame(side, fg_color="transparent")
+        bottom.pack(side="bottom", fill="x", padx=16, pady=16)
+        self.l_status = label(bottom, "● 감시 중", 12, GOOD)
+        self.l_status.pack(anchor="w")
+        self.b_pause = Btn(bottom, "일시정지", self._pause, width=170)
+        self.b_pause.pack(anchor="w", pady=(8, 0))
+        self.l_toast = label(bottom, "", 11, MUTED, wraplength=170, justify="left")
+        self.l_toast.pack(anchor="w", pady=(8, 0))
+
+        self.current = None
+        self.show("감시 목록" if (self.s.get("apify_token") or self.s.get("serpapi_key")) else "설정")
+        self.tray = None
+        self.protocol("WM_DELETE_WINDOW", self.hide)
+        self._start_tray()
+        self.sched.start()
+        self.after(500, self._poll)
+        self.after(30000, self._tick)
+        if minimized or self.s.get("start_minimized"):
+            self.after(200, self.hide)
+
+    # ---------------------------------------------------------------- nav / status
+    def show(self, name):
+        if self.current:
+            self.pages[self.current].pack_forget()
+        self.current = name
+        for n, b in self.nav.items():
+            b.configure(fg_color=CARD if n == name else "transparent", text_color=TEXT if n == name else MUTED)
+        p = self.pages[name]
+        p.pack(fill="both", expand=True)
+        if hasattr(p, "refresh"):
+            p.refresh()
+
+    def refresh_all(self):
+        p = self.pages[self.current]
+        if hasattr(p, "refresh"):
+            p.refresh()
+
+    def toast_status(self, text, color=MUTED):
+        self.l_toast.configure(text=text, text_color=color)
+        self.after(6000, lambda: self.l_toast.configure(text=""))
+
+    def _pause(self):
+        self.sched.paused = not self.sched.paused
+        self.l_status.configure(text="● 일시정지" if self.sched.paused else "● 감시 중",
+                                text_color=WARN if self.sched.paused else GOOD)
+        self.b_pause.configure(text="다시 시작" if self.sched.paused else "일시정지")
+
+    def _poll(self):
+        changed = False
+        try:
+            while True:
+                kind, data = self.events.get_nowait()
+                changed = True
+                if kind == "alert":
+                    self.toast_status(data["title"], ACCENT)
+        except queue.Empty:
+            pass
+        if changed and self.current in ("감시 목록", "알림 기록") and self.state() != "withdrawn":
+            self.refresh_all()
+        self.after(700, self._poll)
+
+    def _tick(self):  # keep "n분 전" labels fresh
+        if self.current == "감시 목록" and self.state() != "withdrawn":
+            self.refresh_all()
+        self.after(60000, self._tick)
+
+    # ---------------------------------------------------------------- tray
+    def _start_tray(self):
+        try:
+            import pystray
+            from PIL import Image
+        except Exception:
+            return
+        try:
+            img = Image.open(resource("assets/icon.png"))
+        except Exception:
+            img = Image.new("RGB", (64, 64), ACCENT)
+
+        def on_open(icon, item):
+            self.after(0, self.restore)
+
+        def on_check(icon, item):
+            for w in self.s.watches():
+                if w["enabled"]:
+                    self.sched.run_now(w["id"])
+
+        def on_quit(icon, item):
+            self.after(0, self.quit_app)
+
+        menu = pystray.Menu(pystray.MenuItem("열기", on_open, default=True),
+                            pystray.MenuItem("전체 지금 확인", on_check),
+                            pystray.MenuItem("종료", on_quit))
+        self.tray = pystray.Icon(APP_NAME, img, f"{APP_NAME} 특가 감시 중", menu)
+        threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def hide(self):
+        if self.tray:
+            self.withdraw()
+        else:
+            self.quit_app()
+
+    def restore(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        self.refresh_all()
+
+    def quit_app(self):
+        self.sched.stop()
+        if self.tray:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+        self.destroy()
+
+
+def main(argv=None):
+    argv = argv if argv is not None else sys.argv[1:]
+    app = App(minimized="--minimized" in argv)
+    app.mainloop()

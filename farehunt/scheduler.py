@@ -1,0 +1,63 @@
+"""Background loop: runs each enabled watch when it is due, plus the sale pages."""
+from __future__ import annotations
+
+import queue
+import threading
+import time
+
+from .config import Settings
+from .db import DB
+from .engine import Engine
+
+SALES_ID = "__sales__"
+
+
+class Scheduler(threading.Thread):
+    def __init__(self, settings: Settings, db: DB, engine: Engine, tick: float = 30):
+        super().__init__(daemon=True)
+        self.s, self.db, self.engine = settings, db, engine
+        self.tick = tick
+        self.paused = False
+        self._stop = threading.Event()
+        self._manual: queue.Queue[str] = queue.Queue()
+        self.running_id: str | None = None
+
+    def run_now(self, watch_id: str):
+        self._manual.put(watch_id)
+
+    def stop(self):
+        self._stop.set()
+
+    def due(self, last_ts: float | None, hours: float) -> bool:
+        return last_ts is None or time.time() - last_ts >= hours * 3600
+
+    def _run(self, wid: str):
+        self.running_id = wid
+        try:
+            if wid == SALES_ID:
+                self.engine.check_sales()
+            else:
+                w = next((x for x in self.s.watches() if x["id"] == wid), None)
+                if w:
+                    self.engine.check_watch(w)
+        finally:
+            self.running_id = None
+
+    def run(self):
+        time.sleep(3)
+        while not self._stop.is_set():
+            try:
+                while not self._manual.empty():
+                    self._run(self._manual.get_nowait())
+                if not self.paused:
+                    for w in self.s.watches():
+                        if self._stop.is_set() or not self._manual.empty():
+                            break
+                        if w.get("enabled") and self.due(self.db.last_run(w["id"]), float(w["interval_hours"])):
+                            self._run(w["id"])
+                    if self.s.get("sale_pages") and self.due(self.db.last_run(SALES_ID),
+                                                             float(self.s.get("sale_interval_hours", 3))):
+                        self._run(SALES_ID)
+            except Exception as e:  # never let the loop die
+                self.db.log(None, "error", f"스케줄러 오류: {e}")
+            self._stop.wait(self.tick)

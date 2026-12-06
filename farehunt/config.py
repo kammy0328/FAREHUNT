@@ -1,0 +1,204 @@
+"""Settings and watch definitions, stored as JSON in %APPDATA%/FAREHUNT."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import threading
+import uuid
+from pathlib import Path
+
+APP_NAME = "FAREHUNT"
+VERSION = "1.0.0"
+
+
+def app_dir() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
+    p = Path(base) / APP_NAME
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+SETTINGS_PATH = app_dir() / "settings.json"
+DB_PATH = app_dir() / "history.db"
+
+# City codes -> airports (Google Flights needs airport codes; Skyscanner/Naver accept city codes)
+CITY_AIRPORTS = {
+    "OSA": "KIX,ITM",
+    "SEL": "ICN,GMP",
+    "TYO": "NRT,HND",
+    "NGO": "NGO",
+    "FUK": "FUK",
+    "SPK": "CTS",
+    "OKA": "OKA",
+    "PUS": "PUS",
+    "BKK": "BKK,DMK",
+    "TPE": "TPE,TSA",
+    "SHA": "PVG,SHA",
+    "BJS": "PEK,PKX",
+    "LON": "LHR,LGW,STN,LTN",
+    "PAR": "CDG,ORY",
+    "NYC": "JFK,EWR,LGA",
+}
+
+
+def airports_for(code: str) -> str:
+    code = code.strip().upper()
+    return CITY_AIRPORTS.get(code, code)
+
+
+def new_watch(**kw) -> dict:
+    w = {
+        "id": uuid.uuid4().hex[:10],
+        "name": "새 감시",
+        "enabled": True,
+        "origin": "OSA",
+        "destination": "SEL",
+        # "fixed": specific date pairs / "flex": always-on scan of the next N days
+        "mode": "fixed",
+        "date_pairs": [],            # [["2027-02-07", "2027-02-11"], ...]; return "" = one-way
+        "flex_days_ahead": 90,
+        "flex_trip_min": 3,
+        "flex_trip_max": 6,
+        "adults": 1,
+        "nonstop_only": False,
+        "outbound_after_hour": None,  # e.g. 9  -> outbound departs at/after 09:00
+        "return_after_hour": None,    # e.g. 17 -> return departs at/after 17:00
+        "target_price": 0,            # KRW, 0 = off. At/below this = 역대급 alert
+        "deal_pct": 15,               # % below recent median -> 특가
+        "mega_pct": 30,               # % below recent median and new all-time low -> 역대급
+        "sources": {"google": True, "skyscanner": True, "naver": False},
+        "interval_hours": 8,
+        "auto_open_on_mega": True,
+        "note": "",
+    }
+    w.update(kw)
+    return w
+
+
+def default_watches() -> list[dict]:
+    return [
+        new_watch(
+            name="오사카↔서울 상시 (역대급 특가)",
+            origin="OSA", destination="SEL", mode="flex",
+            flex_days_ahead=90, flex_trip_min=3, flex_trip_max=6,
+            deal_pct=20, mega_pct=35, interval_hours=24,
+            sources={"google": False, "skyscanner": True, "naver": False},
+            note="앞으로 90일 출발 왕복을 매일 훑어서 평소보다 크게 싼 날짜가 나오면 알림",
+        ),
+        new_watch(
+            name="오사카→서울 2월 일정",
+            origin="OSA", destination="SEL", mode="fixed",
+            date_pairs=[["2027-02-07", "2027-02-11"], ["2027-02-20", "2027-02-23"]],
+            return_after_hour=17, interval_hours=12,
+            sources={"google": True, "skyscanner": True, "naver": False},
+            note="귀국편(서울→오사카) 17시 이후 출발만",
+        ),
+    ]
+
+
+DEFAULT_SALE_PAGES = [
+    {"name": "투어비스 LCC 특가 달력", "url": "https://tourvis.com/promotions/air/air-weekday-special-sale", "enabled": True},
+    {"name": "피치항공 (한국어)", "url": "https://www.flypeach.com/kr", "enabled": True},
+]
+
+DEFAULT_SETTINGS = {
+    "serpapi_key": "",
+    "apify_token": "",
+    "apify_actor": "topapi~skyscanner-scraper",
+    "telegram_token": "",
+    "telegram_chat_id": "",
+    "toast": True,
+    "currency": "KRW",
+    "market": "KR",
+    "sale_keywords": ["특가", "세일", "SALE", "Sale", "프로모션", "할인", "セール"],
+    "sale_interval_hours": 3,
+    "sale_pages": DEFAULT_SALE_PAGES,
+    "watches": None,  # filled with default_watches() on first run
+    "start_minimized": False,
+    "realert_hours": 12,
+}
+
+
+SKY_RESULTS_PER_SEARCH = 25
+APIFY_PER_ROW = 0.0009      # topapi~skyscanner-scraper itinerary row
+APIFY_PER_DAY = 0.001       # calendar price-day row
+SERPAPI_FREE = 250
+
+
+def estimate_monthly(w: dict) -> dict:
+    """Rough monthly usage of one watch: Google searches and Apify dollars."""
+    runs = 30 * 24 / max(float(w.get("interval_hours") or 1), 0.5)
+    src = w.get("sources", {})
+    if w.get("mode") == "flex":
+        days = int(w.get("flex_days_ahead", 90))
+        first = (days * 2 + int(w.get("flex_trip_max", 6))) * APIFY_PER_DAY
+        # monitor mode: only changed days are billed; assume ~35% change per day + a few confirm searches
+        usd = first + (runs - 1) * days * 2 * 0.35 * APIFY_PER_DAY + 4 * SKY_RESULTS_PER_SEARCH * APIFY_PER_ROW
+        return {"google": 4 if src.get("google") else 0, "apify_usd": round(usd, 2) if src.get("skyscanner") else 0}
+    pairs = max(len(w.get("date_pairs") or []), 1)
+    g = int(runs * pairs) if src.get("google") else 0
+    usd = runs * pairs * SKY_RESULTS_PER_SEARCH * APIFY_PER_ROW if src.get("skyscanner") else 0
+    return {"google": g, "apify_usd": round(usd, 2)}
+
+
+class Settings:
+    """Thread-safe JSON-backed settings."""
+
+    def __init__(self, path: Path = SETTINGS_PATH):
+        self.path = path
+        self._lock = threading.RLock()
+        self.data = copy.deepcopy(DEFAULT_SETTINGS)
+        self.load()
+
+    def load(self):
+        with self._lock:
+            if self.path.exists():
+                try:
+                    stored = json.loads(self.path.read_text(encoding="utf-8"))
+                    self.data.update(stored)
+                except Exception:
+                    pass
+            if not self.data.get("watches"):
+                self.data["watches"] = default_watches()
+            # fill keys added in newer versions
+            for w in self.data["watches"]:
+                base = new_watch()
+                for k, v in base.items():
+                    w.setdefault(k, v)
+            self.save()
+
+    def save(self):
+        with self._lock:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.path)
+
+    def get(self, key, default=None):
+        with self._lock:
+            return self.data.get(key, default)
+
+    def set(self, key, value):
+        with self._lock:
+            self.data[key] = value
+            self.save()
+
+    def watches(self) -> list[dict]:
+        with self._lock:
+            return copy.deepcopy(self.data["watches"])
+
+    def upsert_watch(self, watch: dict):
+        with self._lock:
+            ws = self.data["watches"]
+            for i, w in enumerate(ws):
+                if w["id"] == watch["id"]:
+                    ws[i] = watch
+                    break
+            else:
+                ws.append(watch)
+            self.save()
+
+    def delete_watch(self, watch_id: str):
+        with self._lock:
+            self.data["watches"] = [w for w in self.data["watches"] if w["id"] != watch_id]
+            self.save()

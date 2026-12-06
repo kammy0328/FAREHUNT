@@ -1,0 +1,164 @@
+"""SQLite price history, alert log and run log."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    watch_id TEXT NOT NULL,
+    key TEXT NOT NULL,          -- e.g. "2027-02-07|2027-02-11" or "flex"
+    source TEXT NOT NULL,       -- google / skyscanner / naver / best
+    price REAL NOT NULL,
+    ts REAL NOT NULL,
+    depart TEXT, ret TEXT,
+    url TEXT, detail TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_obs ON observations(watch_id, key, source, ts);
+
+CREATE TABLE IF NOT EXISTS calendar (
+    watch_id TEXT NOT NULL,
+    direction TEXT NOT NULL,    -- out / back
+    date TEXT NOT NULL,
+    price REAL NOT NULL,
+    ts REAL NOT NULL,
+    url TEXT,
+    PRIMARY KEY (watch_id, direction, date)
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    watch_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    tier TEXT NOT NULL,         -- deal / mega / sale
+    price REAL,
+    ts REAL NOT NULL,
+    title TEXT, message TEXT, url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sale_seen (
+    page_url TEXT NOT NULL,
+    line_hash TEXT NOT NULL,
+    first_seen REAL NOT NULL,
+    PRIMARY KEY (page_url, line_hash)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    watch_id TEXT, ts REAL NOT NULL, level TEXT, message TEXT
+);
+"""
+
+DAY = 86400
+
+
+class DB:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self._lock:
+            self.conn.executescript(SCHEMA)
+            self.conn.commit()
+
+    def _exec(self, sql, args=()):
+        with self._lock:
+            cur = self.conn.execute(sql, args)
+            self.conn.commit()
+            return cur
+
+    def _all(self, sql, args=()):
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    # ---------- observations ----------
+    def add_obs(self, watch_id, key, source, price, depart=None, ret=None, url=None, detail=None, ts=None):
+        self._exec(
+            "INSERT INTO observations(watch_id,key,source,price,ts,depart,ret,url,detail) VALUES (?,?,?,?,?,?,?,?,?)",
+            (watch_id, key, source, float(price), ts or time.time(), depart, ret, url,
+             json.dumps(detail, ensure_ascii=False) if detail is not None else None),
+        )
+
+    def history(self, watch_id, key, source="best", days=30, before=None):
+        before = before or time.time()
+        return self._all(
+            "SELECT price, ts FROM observations WHERE watch_id=? AND key=? AND source=? AND ts>=? AND ts<? ORDER BY ts",
+            (watch_id, key, source, before - days * DAY, before),
+        )
+
+    def all_time_min(self, watch_id, key, source="best", before=None):
+        before = before or time.time()
+        r = self._all(
+            "SELECT MIN(price) AS m FROM observations WHERE watch_id=? AND key=? AND source=? AND ts<?",
+            (watch_id, key, source, before),
+        )
+        return r[0]["m"] if r and r[0]["m"] is not None else None
+
+    def latest(self, watch_id, limit=20):
+        return self._all(
+            "SELECT * FROM observations WHERE watch_id=? ORDER BY ts DESC LIMIT ?", (watch_id, limit)
+        )
+
+    def latest_best(self, watch_id):
+        r = self._all(
+            "SELECT * FROM observations WHERE watch_id=? AND source='best' ORDER BY ts DESC LIMIT 1", (watch_id,)
+        )
+        return r[0] if r else None
+
+    # ---------- calendar ----------
+    def upsert_calendar(self, watch_id, direction, date, price, url=None):
+        self._exec(
+            "INSERT INTO calendar(watch_id,direction,date,price,ts,url) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(watch_id,direction,date) DO UPDATE SET price=excluded.price, ts=excluded.ts, url=excluded.url",
+            (watch_id, direction, date, float(price), time.time(), url),
+        )
+
+    def calendar(self, watch_id, direction):
+        rows = self._all("SELECT date, price, url FROM calendar WHERE watch_id=? AND direction=?", (watch_id, direction))
+        return {r["date"]: r for r in rows}
+
+    def clear_calendar(self, watch_id):
+        self._exec("DELETE FROM calendar WHERE watch_id=?", (watch_id,))
+
+    # ---------- alerts ----------
+    def add_alert(self, watch_id, key, tier, price, title, message, url):
+        self._exec(
+            "INSERT INTO alerts(watch_id,key,tier,price,ts,title,message,url) VALUES (?,?,?,?,?,?,?,?)",
+            (watch_id, key, tier, price, time.time(), title, message, url),
+        )
+
+    def last_alert(self, watch_id, key):
+        r = self._all("SELECT * FROM alerts WHERE watch_id=? AND key=? ORDER BY ts DESC LIMIT 1", (watch_id, key))
+        return r[0] if r else None
+
+    def recent_alerts(self, limit=200):
+        return self._all("SELECT * FROM alerts ORDER BY ts DESC LIMIT ?", (limit,))
+
+    # ---------- sale pages ----------
+    def sale_known(self, page_url) -> set[str]:
+        return {r["line_hash"] for r in self._all("SELECT line_hash FROM sale_seen WHERE page_url=?", (page_url,))}
+
+    def sale_mark(self, page_url, hashes):
+        now = time.time()
+        with self._lock:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO sale_seen(page_url,line_hash,first_seen) VALUES (?,?,?)",
+                [(page_url, h, now) for h in hashes],
+            )
+            self.conn.commit()
+
+    # ---------- run log ----------
+    def log(self, watch_id, level, message):
+        self._exec("INSERT INTO runs(watch_id,ts,level,message) VALUES (?,?,?,?)", (watch_id, time.time(), level, message))
+
+    def recent_logs(self, limit=300):
+        return self._all("SELECT * FROM runs ORDER BY ts DESC LIMIT ?", (limit,))
+
+    def last_run(self, watch_id):
+        r = self._all("SELECT ts FROM runs WHERE watch_id=? AND level IN ('ok','error') ORDER BY ts DESC LIMIT 1", (watch_id,))
+        return r[0]["ts"] if r else None
