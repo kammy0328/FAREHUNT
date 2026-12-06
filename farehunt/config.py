@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 
 def app_dir() -> Path:
@@ -80,8 +80,8 @@ def new_watch(**kw) -> dict:
 def default_watches() -> list[dict]:
     return [
         new_watch(
-            name="오사카↔서울 상시 (역대급 특가)",
-            origin="OSA", destination="SEL", mode="flex",
+            name="서울→오사카 상시 (역대급 특가)",
+            origin="SEL", destination="OSA", mode="flex",
             flex_days_ahead=90, flex_trip_min=3, flex_trip_max=6,
             deal_pct=20, mega_pct=35, interval_hours=24,
             outbound_hours=[9, 16], return_hours=[17, 23],
@@ -166,6 +166,13 @@ class Settings:
                     pass
             if not self.data.get("watches"):
                 self.data["watches"] = default_watches()
+            if not self.data.get("migrated_flex_sel_osa"):  # v1.1.1: always-on watch is Seoul -> Osaka
+                for w in self.data["watches"]:
+                    if (w.get("mode") == "flex" and w.get("origin") == "OSA" and w.get("destination") == "SEL"
+                            and w.get("name", "").startswith("오사카↔서울 상시")):
+                        w.update(origin="SEL", destination="OSA", name="서울→오사카 상시 (역대급 특가)",
+                                 id=uuid.uuid4().hex[:10])  # new id -> fresh calendar and history
+                self.data["migrated_flex_sel_osa"] = True
             if not self.data.get("bag_fees"):
                 from .baggage import DEFAULT_BAG_FEES
                 self.data["bag_fees"] = copy.deepcopy(DEFAULT_BAG_FEES)

@@ -343,3 +343,37 @@ def test_settings_migration(tmp_path):
     w = Settings(p).watches()[0]
     assert w["outbound_hours"] == [9, 23] and w["return_hours"] == [17, 23]
     assert "return_after_hour" not in w
+
+
+def test_alert_shows_leg_times(env):
+    from farehunt.sources.base import make_leg
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(name="시간표시", mode="fixed", date_pairs=[[dep, ret]], include_bag=True, target_price=400000,
+                  sources={"google": True, "skyscanner": False, "naver": False})
+    out = make_leg("피치항공", "MM 737", "KIX", "GMP", f"{dep} 10:20", f"{dep} 12:20", 120, 0)
+    back = make_leg("제주항공", "7C 1302", "ICN", "KIX", f"{ret} 23:30", f"{ret} 01:15", 105, 0)
+    back["arr"] = (dt.date.fromisoformat(ret) + dt.timedelta(days=1)).isoformat() + " 01:15"
+    fake.google = lambda w, d, r: ([Offer("google", 250000, d, r, airline="피치항공", url="g",
+                                         extra={"legs": [out], "departure_token": "T",
+                                                "leg_airlines": ["피치항공", "피치항공"]})], {})
+    fake.google_return = lambda w, o: back
+    eng.check_watch(w)
+    msg = sent[-1][2]
+    assert "✈️ 가는 편 · 피치항공 MM 737" in msg and "<b>10:20</b> KIX → <b>12:20</b> GMP · 직항 · 2시간" in msg
+    assert "🛬 오는 편 · 제주항공 7C 1302" in msg and "<b>23:30</b> ICN → <b>01:15</b>(+1) KIX" in msg
+    assert "330,000원" in msg   # 250,000 + Peach 40,000 + Jeju 40,000 after the real return airline is known
+
+
+def test_flex_watch_is_seoul_to_osaka(tmp_path):
+    import json
+    from farehunt.config import default_watches
+    flex = default_watches()[0]
+    assert (flex["origin"], flex["destination"], flex["mode"]) == ("SEL", "OSA", "flex")
+    old = dict(new_watch(), name="오사카↔서울 상시 (역대급 특가)", mode="flex", origin="OSA", destination="SEL", id="old1")
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"watches": [old]}))
+    w = Settings(p).watches()[0]
+    assert (w["origin"], w["destination"]) == ("SEL", "OSA") and w["id"] != "old1" and w["name"].startswith("서울→오사카")
+    assert Settings(p).watches()[0]["id"] == w["id"]   # migrates only once

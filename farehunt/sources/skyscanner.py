@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import requests
 
-from .base import Offer, SourceError
+from .base import Offer, SourceError, make_leg
 
 API = "https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
 
@@ -76,10 +76,19 @@ def parse_flights(items, depart, ret) -> list[Offer]:
         airlines = it.get("airlines")
         if isinstance(airlines, list):
             airlines = ", ".join(str(a) for a in airlines)
-        leg_airlines = []
+        leg_airlines, legs = [], []
         for leg in it.get("legs") or []:
             cs = leg.get("carriers") or []
+            name = ", ".join(c.get("name", "") for c in cs if c.get("name"))
             leg_airlines.append((cs[0] or {}).get("name", "") if cs else "")
+            legs.append(make_leg(
+                airline=name,
+                frm=(leg.get("origin") or {}).get("code", ""),
+                to=(leg.get("destination") or {}).get("code", ""),
+                dep=leg.get("departure", ""), arr=leg.get("arrival", ""),
+                dur_min=leg.get("durationMinutes"), stops=leg.get("stopCount") or 0,
+                via=[l.get("airport", "") for l in leg.get("layovers") or []],
+            ))
         out.append(Offer(
             source="skyscanner",
             price=float(price),
@@ -93,6 +102,7 @@ def parse_flights(items, depart, ret) -> list[Offer]:
             agent=it.get("cheapestAgent") or (cheapest or {}).get("name", ""),
             extra={
                 "leg_airlines": leg_airlines,
+                "legs": legs,
                 "searchUrl": it.get("searchUrl", ""),
                 "agents": [{"name": a.get("name"), "price": a.get("price"), "url": a.get("bookingUrl")}
                            for a in agents[:6]],

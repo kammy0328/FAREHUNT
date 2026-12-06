@@ -28,6 +28,41 @@ def today() -> dt.date:
     return dt.date.today()
 
 
+WEEKDAYS = "월화수목금토일"
+
+
+def dur_txt(m) -> str:
+    if not m:
+        return ""
+    h, mm = divmod(int(m), 60)
+    return f"{h}시간 {mm}분" if h and mm else (f"{h}시간" if h else f"{mm}분")
+
+
+def leg_lines(label: str, leg: dict) -> list[str]:
+    """✈️ 가는 편 · 피치항공 MM 737
+       2/7(일) 10:20 KIX → 12:20 GMP · 직항 2시간"""
+    head = f"{label} · {html.escape(leg.get('airline') or '항공사 미상')}"
+    if leg.get("flight"):
+        head += f" {html.escape(leg['flight'])}"
+    dep, arr = leg.get("dep", ""), leg.get("arr", "")
+    try:
+        d0 = dt.date.fromisoformat(dep[:10])
+        day = f"{d0.month}/{d0.day}({WEEKDAYS[d0.weekday()]})"
+    except ValueError:
+        d0, day = None, dep[:10]
+    plus = ""
+    if d0 and arr[:10] and arr[:10] != dep[:10]:
+        try:
+            plus = f"(+{(dt.date.fromisoformat(arr[:10]) - d0).days})"
+        except ValueError:
+            pass
+    stops = "직항" if not leg.get("stops") else f"{leg['stops']}회 경유" + (
+        f"({', '.join(v for v in leg.get('via', []) if v)})" if leg.get("via") else "")
+    info = " · ".join(x for x in [stops, dur_txt(leg.get("dur_min"))] if x)
+    body = f"   {day} <b>{dep[11:16]}</b> {leg.get('from', '')} → <b>{arr[11:16]}</b>{plus} {leg.get('to', '')}"
+    return [head, body + (f" · {info}" if info else "")]
+
+
 def hours_txt(rng) -> str:
     return f"{int(rng[0]):02d}~{int(rng[1]):02d}시" if rng else "상관없음"
 
@@ -42,6 +77,12 @@ class Sources:
         return google.search(self.s.get("serpapi_key"), w["origin"], w["destination"], dep, ret,
                              w["adults"], w["nonstop_only"], w.get("outbound_hours"),
                              w.get("return_hours"), self.s.get("currency"))
+
+    def google_return(self, w, offer):
+        return google.return_leg(self.s.get("serpapi_key"), w["origin"], w["destination"], offer.depart_date,
+                                 offer.return_date, offer.extra.get("departure_token"), w["adults"],
+                                 w["nonstop_only"], w.get("outbound_hours"), w.get("return_hours"),
+                                 self.s.get("currency"))
 
     def skyscanner(self, w, dep, ret, max_results=SKY_RESULTS_PER_SEARCH):
         return skyscanner.search(self.s.get("apify_token"), self.s.get("apify_actor"), w["origin"],
@@ -175,6 +216,7 @@ class Engine:
         last = self.db.last_alert(w["id"], key)
         if not detector.should_alert(last, verdict.tier, best.price, now=time.time()):
             return False
+        self._complete_legs(w, best)
         mega = verdict.tier == "mega"
         head = "🔥 역대급 특가" if mega else "💸 특가"
         dates = best.depart_date + (f" ~ {best.return_date}" if best.return_date else " (편도)")
@@ -194,7 +236,16 @@ class Engine:
         info = " · ".join(x for x in [best.agent and f"판매처 {best.agent}", best.airline and f"항공사 {best.airline}"] if x)
         if info:
             lines.append(html.escape(info))
-        if best.depart_time:
+        legs = best.extra.get("legs") or []
+        if legs:
+            lines.append("")
+            lines += leg_lines("✈️ 가는 편", legs[0])
+            if len(legs) > 1:
+                lines += leg_lines("🛬 오는 편", legs[1])
+            elif best.return_date:
+                lines.append(f"🛬 오는 편 · {best.return_date} (세부 시간은 예약 페이지에서 확인)")
+            lines.append("")
+        elif best.depart_time:
             t = f"출발 {best.depart_time.replace('T', ' ')[:16]}"
             if best.return_time:
                 t += f" / 귀국 {best.return_time.replace('T', ' ')[:16]}"
@@ -217,6 +268,32 @@ class Engine:
         if mega and w.get("auto_open_on_mega", True) and best.url:
             notify.open_url(best.url)
         return True
+
+    def _complete_legs(self, w, best: Offer):
+        """Google's first search only describes the outbound flight; fetch the return for the alert."""
+        legs = best.extra.get("legs") or []
+        if best.source != "google" or not best.return_date or len(legs) != 1 or not best.extra.get("departure_token"):
+            return
+        fn = getattr(self.src, "google_return", None)
+        if not fn:
+            return
+        try:
+            back = fn(w, best)
+        except Exception as e:
+            self.db.log(w["id"], "warn", f"구글 귀국편 세부 조회 실패: {e}")
+            return
+        if not back:
+            return
+        legs.append(back)
+        best.extra["legs"] = legs
+        if back.get("airline"):
+            best.extra["leg_airlines"] = [legs[0].get("airline", "").split(",")[0].strip(),
+                                          back["airline"].split(",")[0].strip()]
+            if w.get("include_bag") and "base" in best.extra:
+                fee, known = baggage.bag_total(best.extra["leg_airlines"], best.airline, 2, w["adults"],
+                                               self.s.get("bag_fees") or baggage.DEFAULT_BAG_FEES)
+                best.extra.update(bag=fee, bag_known=known)
+                best.price = best.extra["base"] + fee
 
     # ------------------------------------------------------------------ modes
     def _check_fixed(self, w) -> str:

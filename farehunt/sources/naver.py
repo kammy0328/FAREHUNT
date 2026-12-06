@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import time
 
-from .base import Offer, SourceError, UA
+from .base import Offer, SourceError, UA, make_leg
 
 KOREAN_AIRPORTS = {"SEL", "ICN", "GMP", "PUS", "CJU", "TAE", "CJJ", "KWJ", "RSU", "USN", "MWX", "YNY", "KUV", "WJU", "HIN", "KPO"}
 TIME_AP = re.compile(r"^(\d{2}):(\d{2})([A-Z]{3})$")
@@ -32,7 +32,17 @@ def _leg(dep_line, arr_line, dur_line, date):
     if not a or not b:
         return None
     stops = 0 if "직항" in dur_line else (int(m.group(1)) if (m := re.search(r"(\d+)회", dur_line)) else 1)
-    return {"time": f"{date} {a.group(1)}:{a.group(2)}", "from": a.group(3), "to": b.group(3), "stops": stops}
+    h = re.search(r"(\d+)시간", dur_line)
+    mi = re.search(r"(\d+)분", dur_line)
+    dur = (int(h.group(1)) * 60 if h else 0) + (int(mi.group(1)) if mi else 0) or None
+    dep_t = f"{date} {a.group(1)}:{a.group(2)}"
+    # arrival date: same day unless the clock goes backwards (overnight)
+    arr_date = date
+    if (int(b.group(1)), int(b.group(2))) < (int(a.group(1)), int(a.group(2))):
+        import datetime as _dt
+        arr_date = (_dt.date.fromisoformat(date) + _dt.timedelta(days=1)).isoformat()
+    return {"time": dep_t, "arr": f"{arr_date} {b.group(1)}:{b.group(2)}", "from": a.group(3),
+            "to": b.group(3), "stops": stops, "dur_min": dur}
 
 
 BADGE = re.compile(r"^(CO2|최저가|추천|특가|인기|단독|\+\d|좌석|잔여|마감)")
@@ -93,7 +103,9 @@ def parse_cards(text: str, depart: str, ret: str = "", url: str = "") -> list[Of
             airline=", ".join(names), depart_time=legs[0]["time"],
             return_time=legs[1]["time"] if ret else "",
             stops=sum(l["stops"] for l in legs), url=url, agent="네이버 항공권",
-            extra={"legs": legs, "leg_airlines": [l["airline"] for l in legs]},
+            extra={"legs": [make_leg(airline=l["airline"], frm=l["from"], to=l["to"], dep=l["time"],
+                                     arr=l["arr"], dur_min=l["dur_min"], stops=l["stops"]) for l in legs],
+                   "leg_airlines": [l["airline"] for l in legs]},
         ))
     return out
 

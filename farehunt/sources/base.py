@@ -55,3 +55,14 @@ def passes_time_filter(o: Offer, outbound_hours=None, return_hours=None) -> bool
     if o.return_date and not in_range(hour_of(o.return_time), return_hours):
         return False
     return True
+
+
+def norm_time(t: str) -> str:
+    """'2027-02-07T07:40:00' / '2027-02-07 07:40' -> '2027-02-07 07:40'"""
+    return (t or "").replace("T", " ")[:16]
+
+
+def make_leg(airline="", flight="", frm="", to="", dep="", arr="", dur_min=None, stops=0, via=None) -> dict:
+    return {"airline": airline or "", "flight": flight or "", "from": frm or "", "to": to or "",
+            "dep": norm_time(dep), "arr": norm_time(arr), "dur_min": dur_min, "stops": stops or 0,
+            "via": via or []}

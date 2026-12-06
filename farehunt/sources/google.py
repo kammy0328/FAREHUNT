@@ -4,7 +4,7 @@ from __future__ import annotations
 import requests
 
 from ..config import airports_for
-from .base import Offer, SourceError
+from .base import Offer, SourceError, make_leg
 
 ENDPOINT = "https://serpapi.com/search.json"
 
@@ -55,6 +55,17 @@ def parse(data: dict, depart: str, ret: str) -> tuple[list[Offer], dict]:
                 a = leg.get("airline")
                 if a and a not in airlines:
                     airlines.append(a)
+            last = legs[-1]
+            leg = make_leg(
+                airline=", ".join(airlines),
+                flight=", ".join(f["flight_number"] for f in legs if f.get("flight_number")),
+                frm=(first.get("departure_airport") or {}).get("id", ""),
+                to=(last.get("arrival_airport") or {}).get("id", ""),
+                dep=(first.get("departure_airport") or {}).get("time", ""),
+                arr=(last.get("arrival_airport") or {}).get("time", ""),
+                dur_min=it.get("total_duration"), stops=max(len(legs) - 1, 0),
+                via=[(l.get("id") or "") for l in it.get("layovers") or []],
+            )
             offers.append(Offer(
                 source="google",
                 price=float(price),
@@ -65,7 +76,8 @@ def parse(data: dict, depart: str, ret: str) -> tuple[list[Offer], dict]:
                 stops=max(len(legs) - 1, 0),
                 url=url,
                 agent="Google 항공편",
-                extra={"leg_airlines": [airlines[0]] * (2 if ret else 1) if airlines else []},
+                extra={"leg_airlines": [airlines[0]] * (2 if ret else 1) if airlines else [],
+                       "legs": [leg], "departure_token": it.get("departure_token")},
             ))
     insights = data.get("price_insights") or {}
     return offers, insights
@@ -96,3 +108,20 @@ def account_info(api_key):
     if "error" in data:
         raise SourceError(data["error"])
     return data
+
+
+def return_leg(api_key, origin, dest, depart, ret, departure_token, adults=1, nonstop=False,
+               outbound_hours=None, return_hours=None, currency="KRW", timeout=60) -> dict | None:
+    """One extra search: the return flight that goes with a chosen outbound (used only for alerts)."""
+    params = build_params(api_key, origin, dest, depart, ret, adults, nonstop,
+                          outbound_hours, return_hours, currency)
+    params["departure_token"] = departure_token
+    try:
+        data = requests.get(ENDPOINT, params=params, timeout=timeout).json()
+    except Exception as e:
+        raise SourceError(f"SerpApi 귀국편 조회 실패: {e}") from e
+    offers, _ = parse(data, ret, "")
+    if not offers:
+        return None
+    best = min(offers, key=lambda o: o.price)
+    return best.extra["legs"][0]
