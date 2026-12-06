@@ -8,7 +8,7 @@ import time
 import traceback
 from typing import Callable
 
-from . import baggage, chart, detector, notify
+from . import baggage, chart, detector, links, notify
 from .config import SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
@@ -366,42 +366,54 @@ class Engine:
         allmin = self.db.all_time_min(w["id"], key, "calendar")
         v = detector.evaluate(total, hist, allmin, w["deal_pct"], w["mega_pct"],
                               0, None, window_baseline=window_med)
-        self.db.add_obs(w["id"], key, "calendar", total, d, r, out[d].get("url"))
-        summary = f"최저 조합 {d}~{r} 편도 합계 {fmt(total)} (기간 중앙값 {fmt(window_med)})"
+        rt_url = links.skyscanner(w["origin"], w["destination"], d, r, w["adults"])
+        self.db.add_obs(w["id"], key, "calendar", total, d, r, rt_url,
+                        {"out": out[d]["price"], "back": back[r]["price"],
+                         "out_url": out[d].get("url"), "back_url": back[r].get("url")})
+        summary = f"편도 조합 후보 {d}~{r} {fmt(total)} (기간 중앙값 {fmt(window_med)})"
         target = w.get("target_price") or 0
-        if not v.tier and not target:
-            return summary
+        hot = bool(v.tier or target)
 
-        # confirm with a real round-trip search for those dates (time windows, nonstop, bags applied)
-        offers, insights, errors = self._collect(w, d, r)
+        # Round-trip check for the cheapest date pair, with time windows / nonstop / bags applied.
+        # Every run: Naver only (free). When it looks like a deal: every enabled source.
+        if hot:
+            offers, insights, errors = self._collect(w, d, r)
+        elif w.get("sources", {}).get("naver"):
+            offers, insights, errors = self._collect(dict(w, sources={"naver": True}), d, r)
+        else:
+            offers, insights, errors = [], {}, []
         for e in errors:
-            self._log(w["id"], "warn", f"확인 검색 {e}")
+            self._log(w["id"], "warn", f"왕복 확인 {e}")
         per = self._per_source_min(offers)
         rt = self._best(offers)
-        cal_offer = Offer(source="skyscanner", price=total, depart_date=d, return_date=r,
-                          url=out[d].get("url") or "", agent="편도 2장 조합")
+        if rt:
+            self.db.add_obs(w["id"], key, "best", rt.price, d, r, rt.url, rt.to_dict())
+            summary += f" · 왕복 확인 {fmt(rt.price)} ({SOURCE_NAMES.get(rt.source, rt.source)})"
+        elif offers == [] and not errors and (hot or w.get("sources", {}).get("naver")):
+            summary += " · 조건에 맞는 왕복 없음"
+        if not hot:
+            return summary
+
         extra = [f"편도 2장 조합가 {fmt(total)} (가는 편 {fmt(out[d]['price'])} + 오는 편 {fmt(back[r]['price'])}, 시간·수하물 조건 전)"]
         if rt:
             best = rt
-            self.db.add_obs(w["id"], key, "best", rt.price, d, r, rt.url, rt.to_dict())
         else:
+            best = Offer(source="skyscanner", price=total, depart_date=d, return_date=r,
+                         url=rt_url, agent="편도 2장 조합 (왕복 검색 링크)")
             if w.get("include_bag"):
-                cal_offer.extra.update(base=total, bag=baggage.UNKNOWN_FEE * 2 * w["adults"], bag_known=False)
-                cal_offer.price = total + cal_offer.extra["bag"]
-            best = cal_offer
-            if back[r].get("url"):
-                extra.append(f"오는 편 검색: {back[r]['url']}")
+                best.extra.update(base=total, bag=baggage.UNKNOWN_FEE * 2 * w["adults"], bag_known=False)
+                best.price = total + best.extra["bag"]
             extra.append(f"가는 편 {hours_txt(w.get('outbound_hours'))} · 오는 편 {hours_txt(w.get('return_hours'))} 조건에 맞는 왕복은 못 찾았어요")
         if target and best.price <= target:
             v.tier = "mega"
             v.reasons.insert(0, f"목표가 {target:,.0f}원 이하")
         if not v.tier:
-            return summary + f" · 확인 검색 {fmt(best.price)}"
+            return summary
         # the baseline is on one-way calendar sums, not on the confirmed (bag-inclusive) round-trip price
-        v.reasons = [f"편도 최저가 조합이 {r}" if "중앙값" in r else r for r in v.reasons]
+        v.reasons = [f"편도 최저가 조합이 {x}" if "중앙값" in x else x for x in v.reasons]
         v.baseline = None
         fired = self._fire(w, key, v, best, per, extra)
-        return summary + f" · 확인 {fmt(best.price)} [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
+        return summary + f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
 
     # ------------------------------------------------------------------ public
     def check_watch(self, w: dict) -> str:
@@ -463,9 +475,13 @@ class Engine:
     def _watch_line(self, w) -> tuple[str, str | None]:
         """One summary block for a watch + the URL of its current best."""
         now = time.time()
-        src = "calendar" if w["mode"] == "flex" else "best"
+        src = "best"
         rows = [r for r in self.db.latest(w["id"], 400) if r["source"] == src
                 and r["key"].endswith("|bag") == bool(w.get("include_bag"))]
+        if w["mode"] == "flex" and not rows:  # no round-trip check yet -> show the one-way candidate
+            src = "calendar"
+            rows = [r for r in self.db.latest(w["id"], 400) if r["source"] == src
+                    and r["key"].endswith("|bag") == bool(w.get("include_bag"))]
         logs = [l for l in self.db.recent_logs(400) if l["watch_id"] == w["id"]]
         status = ""
         if logs and logs[0]["level"] == "error":
@@ -485,7 +501,7 @@ class Engine:
             diff = " (어제와 같음)" if abs(dlt) < 1 else f" ({'▲' if dlt > 0 else '▼'}{abs(dlt):,.0f})"
         dates = f"{cur['depart']}~{cur['ret']}" if cur["ret"] else (cur["depart"] or "")
         low_txt = " · 30일 최저 갱신!" if cur["price"] <= low else f" · 30일 최저 {fmt(low)}"
-        kind = " (편도 2장 합계, 수하물 제외)" if src == "calendar" else ""
+        kind = " (편도 2장 합계, 조건 전)" if src == "calendar" else " 왕복"
         return (f"• <b>{html.escape(w['name'])}</b>\n   {fmt(cur['price'])}{kind}{diff} · {dates}{low_txt}{status}",
                 cur.get("url"))
 

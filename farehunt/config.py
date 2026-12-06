@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 
 
 def app_dir() -> Path:
@@ -147,6 +147,33 @@ def estimate_monthly(w: dict) -> dict:
     return {"google": g, "apify_usd": round(usd, 2)}
 
 
+def backup_before_upgrade(keep: int = 5) -> Path | None:
+    """Copy settings.json + history.db to backups/ when a new app version runs for the first time.
+
+    Price history, alerts and watches live in %APPDATA%\\FAREHUNT, not next to the exe, so replacing the
+    exe never deletes them. This is an extra safety net in case a future version changes something.
+    Must run before the database is opened.
+    """
+    import shutil
+    import time as _t
+    marker = app_dir() / "last_version.txt"
+    last = marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
+    if last == VERSION:
+        return None
+    dest = None
+    if SETTINGS_PATH.exists() or DB_PATH.exists():
+        dest = app_dir() / "backups" / f"{last or 'old'}_{_t.strftime('%Y%m%d_%H%M%S')}"
+        dest.mkdir(parents=True, exist_ok=True)
+        for f in (SETTINGS_PATH, DB_PATH):
+            if f.exists():
+                shutil.copy2(f, dest / f.name)
+        olds = sorted((app_dir() / "backups").iterdir(), key=lambda p: p.stat().st_mtime)
+        for o in olds[:-keep]:
+            shutil.rmtree(o, ignore_errors=True)
+    marker.write_text(VERSION, encoding="utf-8")
+    return dest
+
+
 class Settings:
     """Thread-safe JSON-backed settings."""
 
@@ -166,6 +193,7 @@ class Settings:
                     pass
             if not self.data.get("watches"):
                 self.data["watches"] = default_watches()
+            # NOTE: never change a watch's id in a migration again; history and calendar are keyed by it.
             if not self.data.get("migrated_flex_sel_osa"):  # v1.1.1: always-on watch is Seoul -> Osaka
                 for w in self.data["watches"]:
                     if (w.get("mode") == "flex" and w.get("origin") == "OSA" and w.get("destination") == "SEL"

@@ -42,19 +42,23 @@ def daily_min(rows: list[dict]) -> list[tuple[dt.date, float]]:
 
 
 def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subtitle: str = "",
-           size=(960, 440), scale=2) -> Image.Image:
+           size=(960, 440), scale=2, compact=False, bg=BG) -> Image.Image:
     W, H = size[0] * scale, size[1] * scale
-    img = Image.new("RGB", (W, H), BG)
+    img = Image.new("RGB", (W, H), bg)
     d = ImageDraw.Draw(img)
     f_title, f_small, f_tick = _font(20 * scale), _font(13 * scale), _font(12 * scale)
     pad_l, pad_r, pad_t, pad_b = 92 * scale, 28 * scale, 70 * scale, 46 * scale
+    if compact:
+        f_small, f_tick = _font(11 * scale), _font(10 * scale)
+        pad_l, pad_r, pad_t, pad_b = 46 * scale, 12 * scale, 26 * scale, 22 * scale
     d.text((24 * scale, 16 * scale), title, font=f_title, fill=TEXT)
     if subtitle:
         d.text((24 * scale, 44 * scale), subtitle, font=f_small, fill=MUTED)
 
     pts = [(x, y) for s in series.values() for x, y in s]
     if not pts:
-        d.text((W // 2 - 90 * scale, H // 2), "아직 가격 기록이 없어요", font=f_small, fill=MUTED)
+        msg = "가격 기록이 쌓이면 여기에 추이가 보여요"
+        d.text(((W - d.textlength(msg, font=f_small)) / 2, H / 2 - 8 * scale), msg, font=f_small, fill=MUTED)
         return img
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
@@ -73,27 +77,29 @@ def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subt
     def Y(v):
         return pad_t + (1 - (v - y0) / (y1 - y0)) * ph
 
-    for i in range(5):  # horizontal grid + price labels
-        v = y0 + (y1 - y0) * i / 4
+    n_grid = 3 if compact else 5
+    for i in range(n_grid):  # horizontal grid + price labels
+        v = y0 + (y1 - y0) * i / (n_grid - 1)
         yy = Y(v)
         d.line([(pad_l, yy), (W - pad_r, yy)], fill=GRID, width=scale)
         lab = f"{v / 10000:,.1f}만"
-        d.text((pad_l - 10 * scale - d.textlength(lab, font=f_tick), yy - 8 * scale), lab, font=f_tick, fill=MUTED)
+        d.text((pad_l - 8 * scale - d.textlength(lab, font=f_tick), yy - 7 * scale), lab, font=f_tick, fill=MUTED)
     days = (x1 - x0).days
-    step = max(1, days // 6)
+    step = max(1, days // (4 if compact else 6))
     k = 0
     while k <= days:  # date labels
         v = x0 + dt.timedelta(days=k)
         lab = v.strftime("%m/%d")
-        d.text((X(v) - d.textlength(lab, font=f_tick) / 2, H - pad_b + 12 * scale), lab, font=f_tick, fill=MUTED)
+        d.text((X(v) - d.textlength(lab, font=f_tick) / 2, H - pad_b + (6 if compact else 12) * scale), lab,
+               font=f_tick, fill=MUTED)
         k += step
 
     for i, (name, s) in enumerate(series.items()):
         c = COLORS[i % len(COLORS)]
         if len(s) > 1:
-            d.line([(X(x), Y(y)) for x, y in s], fill=c, width=3 * scale, joint="curve")
+            d.line([(X(x), Y(y)) for x, y in s], fill=c, width=(2 if compact else 3) * scale, joint="curve")
         for x, y in s:
-            r = 4 * scale
+            r = (3 if compact else 4) * scale
             d.ellipse([X(x) - r, Y(y) - r, X(x) + r, Y(y) + r], fill=c)
         lo = min(s, key=lambda p: p[1])  # mark the series low
         lab = f"최저 {lo[1]:,.0f}"
@@ -108,10 +114,11 @@ def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subt
         c = COLORS[i % len(COLORS)]
         tw = d.textlength(name, font=f_small)
         x -= tw
-        d.text((x, 20 * scale), name, font=f_small, fill=TEXT)
+        ty = (5 if compact else 20) * scale
+        d.text((x, ty), name, font=f_small, fill=TEXT)
+        x -= 14 * scale
+        d.ellipse([x, ty + 4 * scale, x + 9 * scale, ty + 13 * scale], fill=c)
         x -= 16 * scale
-        d.ellipse([x, 24 * scale, x + 10 * scale, 34 * scale], fill=c)
-        x -= 18 * scale
     return img
 
 
@@ -124,18 +131,20 @@ def to_png(img: Image.Image) -> bytes:
 def watch_series(db, w: dict, days: int = 30) -> dict[str, list]:
     """Daily lowest 'best' price per date pair (fixed) or the whole window (flex)."""
     out = {}
-    if w["mode"] == "flex":
-        keys = [("flex", "최저 조합 (편도 2장 합계)")]
-    else:
-        keys = []
-        for p in w.get("date_pairs", []):
-            dep, ret = p[0], (p[1] if len(p) > 1 else "")
-            label = f"{dep[5:].replace('-', '/')}~{ret[5:].replace('-', '/')}" if ret else dep[5:].replace('-', '/')
-            keys.append((f"{dep}|{ret}", label))
     suffix = "|bag" if w.get("include_bag") else ""
-    src = "calendar" if w["mode"] == "flex" else "best"
+    if w["mode"] == "flex":
+        for src, label in (("best", "왕복 확인가"), ("calendar", "편도 2장 합계")):
+            rows = db.history(w["id"], "flex" + suffix, src, days=days)
+            if rows:
+                out[label] = daily_min(rows)
+        return out
+    keys = []
+    for p in w.get("date_pairs", []):
+        dep, ret = p[0], (p[1] if len(p) > 1 else "")
+        label = f"{dep[5:].replace('-', '/')}~{ret[5:].replace('-', '/')}" if ret else dep[5:].replace('-', '/')
+        keys.append((f"{dep}|{ret}", label))
     for key, label in keys:
-        rows = db.history(w["id"], key + suffix, src, days=days)
+        rows = db.history(w["id"], key + suffix, "best", days=days)
         if rows:
             out[label] = daily_min(rows)
     return out
@@ -143,5 +152,5 @@ def watch_series(db, w: dict, days: int = 30) -> dict[str, list]:
 
 def subtitle(w: dict) -> str:
     if w["mode"] == "flex":
-        return "최근 30일 하루 최저가 · 편도 캘린더 합계 (시간·수하물 조건 전)"
+        return "최근 30일 하루 최저가 · 왕복 확인가(조건 적용) / 편도 2장 합계(조건 전)"
     return "최근 30일 하루 최저가" + (" · 위탁수하물 포함" if w.get("include_bag") else "")

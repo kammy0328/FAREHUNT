@@ -377,3 +377,43 @@ def test_flex_watch_is_seoul_to_osaka(tmp_path):
     w = Settings(p).watches()[0]
     assert (w["origin"], w["destination"]) == ("SEL", "OSA") and w["id"] != "old1" and w["name"].startswith("서울→오사카")
     assert Settings(p).watches()[0]["id"] == w["id"]   # migrates only once
+
+
+def test_backup_before_upgrade(tmp_path, monkeypatch):
+    from farehunt import config
+    monkeypatch.setattr(config, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "history.db")
+    (tmp_path / "settings.json").write_text("{}")
+    (tmp_path / "history.db").write_bytes(b"x")
+    (tmp_path / "last_version.txt").write_text("1.1.1")
+    dest = config.backup_before_upgrade()
+    assert dest and (dest / "history.db").read_bytes() == b"x" and dest.name.startswith("1.1.1_")
+    assert config.backup_before_upgrade() is None          # same version -> no second backup
+    assert (tmp_path / "history.db").exists()               # originals untouched
+
+
+def test_links_round_trip():
+    from farehunt import links
+    u = links.skyscanner("SEL", "OSA", "2027-01-14", "2027-01-18")
+    assert u.startswith("https://www.skyscanner.co.kr/transport/flights/sela/osaa/270114/270118/") and "rtn=1" in u
+    assert "/icn/kix/" in links.skyscanner("ICN", "KIX", "2027-01-14", "2027-01-18")
+    assert "SEL-OSA-20270114/OSA-SEL-20270118" in links.naver_url("SEL", "OSA", "2027-01-14", "2027-01-18")
+
+
+def test_flex_quiet_run_checks_round_trip_with_naver_only(env):
+    s, db, fake, eng, sent, opened = env
+    t = dt.date.today()
+    for i in range(1, 40):
+        d = (t + dt.timedelta(days=i)).isoformat()
+        fake.cal_out[d] = 90000 + (i % 5) * 3000
+        fake.cal_back[d] = 90000 + (i % 3) * 3000
+    calls = []
+    fake.naver = lambda w, d, r: calls.append((d, r)) or [Offer("naver", 230000, d, r, airline="진에어", url="n")]
+    w = new_watch(mode="flex", flex_days_ahead=30, include_bag=True,
+                  sources={"google": True, "skyscanner": True, "naver": True})
+    msg = eng.check_watch(w)
+    assert len(calls) == 1 and not any(c[0] in ("google", "sky") for c in fake.calls)  # no paid searches
+    assert "왕복 확인 230,000원 (네이버)" in msg and sent == []
+    cal = [r for r in db.latest(w["id"], 10) if r["source"] == "calendar"][0]
+    assert "rtn=1" in cal["url"]

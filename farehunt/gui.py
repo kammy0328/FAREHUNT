@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import queue
 import sys
@@ -12,9 +13,10 @@ import webbrowser
 import customtkinter as ctk
 
 from . import notify
-from .config import APP_NAME, DB_PATH, SERPAPI_FREE, VERSION, Settings, estimate_monthly, new_watch
+from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERSION, Settings, estimate_monthly, new_watch
 from .db import DB
 from .engine import Engine, fmt
+from .links import all_links
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
 
@@ -89,6 +91,51 @@ def autostart_enabled() -> bool:
         return False
 
 
+WEEKDAYS = "월화수목금토일"
+
+
+def date_txt(dep, ret=""):
+    def one(x):
+        try:
+            d = dt.date.fromisoformat(x)
+            return f"{d.month}/{d.day}({WEEKDAYS[d.weekday()]})"
+        except (TypeError, ValueError):
+            return x or ""
+    return f"{one(dep)} ~ {one(ret)}" if ret else one(dep)
+
+
+def note_txt(source_name, extra, ts, tail=""):
+    parts = []
+    if source_name:
+        parts.append(f"{source_name} 최저")
+    extra = extra or {}
+    if "bag" in extra:
+        if not extra["bag"]:
+            parts.append("수하물 포함 운임")
+        else:
+            est = " 추정" if not extra.get("bag_known", True) else ""
+            parts.append(f"운임 {extra['base']:,.0f}원 + 수하물{est} {extra['bag']:,.0f}원")
+    if tail:
+        parts.append(tail)
+    parts.append(ago(ts))
+    return "  ·  ".join(parts)
+
+
+def leg_text(leg: dict) -> str:
+    dep, arr = leg.get("dep", ""), leg.get("arr", "")
+    plus = ""
+    if arr[:10] and dep[:10] and arr[:10] != dep[:10]:
+        try:
+            plus = f"(+{(dt.date.fromisoformat(arr[:10]) - dt.date.fromisoformat(dep[:10])).days})"
+        except ValueError:
+            pass
+    stops = "직항" if not leg.get("stops") else f"{leg['stops']}회 경유"
+    m = leg.get("dur_min")
+    dur = f" {int(m) // 60}시간 {int(m) % 60:02d}분" if m else ""
+    air = (leg.get("airline") or "") + (f" {leg['flight']}" if leg.get("flight") else "")
+    return f"{date_txt(dep[:10])} {dep[11:16]} {leg.get('from', '')} → {arr[11:16]}{plus} {leg.get('to', '')}  ·  {stops}{dur}  ·  {air}"
+
+
 # ====================================================================== widgets
 class Btn(ctk.CTkButton):
     def __init__(self, master, text, command=None, kind="ghost", width=90, **kw):
@@ -99,6 +146,17 @@ class Btn(ctk.CTkButton):
         }
         super().__init__(master, text=text, command=command, width=width, height=32, corner_radius=8,
                          font=font(12, "bold"), **styles[kind], **kw)
+
+
+class SmallBtn(ctk.CTkButton):
+    def __init__(self, master, text, command=None, kind="ghost"):
+        styles = {
+            "primary": dict(fg_color=ACCENT, hover_color=ACCENT_HI, text_color="#fff"),
+            "ghost": dict(fg_color=CARD_HI, hover_color=LINE, text_color=TEXT),
+            "danger": dict(fg_color="transparent", hover_color="#3a1f22", text_color=BAD),
+        }
+        super().__init__(master, text=text, command=command, height=26, corner_radius=7,
+                         width=max(44, 12 * len(text) + 14), font=font(11, "bold"), **styles[kind])
 
 
 def label(master, text, size=13, color=TEXT, weight="normal", **kw):
@@ -412,6 +470,7 @@ class WatchesPage(ctk.CTkFrame):
     def refresh(self):
         for c in self.list.winfo_children():
             c.destroy()
+        self._imgs = []
         ws = self.app.s.watches()
         tot_g = sum(estimate_monthly(w)["google"] for w in ws if w["enabled"])
         tot_a = sum(estimate_monthly(w)["apify_usd"] for w in ws if w["enabled"])
@@ -423,61 +482,151 @@ class WatchesPage(ctk.CTkFrame):
         for w in ws:
             self._card(w)
 
+    # ------------------------------------------------------------------ card
+    @staticmethod
+    def _detail(row):
+        try:
+            return json.loads(row["detail"]) if row and row.get("detail") else {}
+        except ValueError:
+            return {}
+
+    def _latest(self, w, source):
+        """Newest observation per key for a source, matching the watch's bag setting."""
+        bag = bool(w.get("include_bag"))
+        out = {}
+        for r in self.app.db.latest(w["id"], 600):
+            if r["source"] == source and r["key"].endswith("|bag") == bag:
+                out.setdefault(r["key"], r)
+        return out
+
+    def _price_row(self, parent, badge, badge_color, price, dates, note, legs, buttons, big=True):
+        row = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=10)
+        row.pack(fill="x", pady=4)
+        top = ctk.CTkFrame(row, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(10, 0))
+        ctk.CTkLabel(top, text=badge, font=font(11, "bold"), text_color="#fff", fg_color=badge_color,
+                     corner_radius=6, height=22).pack(side="left")
+        label(top, fmt(price), 19 if big else 15, TEXT, "bold").pack(side="left", padx=(10, 8))
+        label(top, dates, 13, TEXT).pack(side="left")
+        if note:
+            label(row, note, 11, MUTED, anchor="w", justify="left", wraplength=520).pack(anchor="w", padx=14, pady=(2, 0))
+        for i, leg in enumerate(legs or []):
+            label(row, ("가는 편  " if i == 0 else "오는 편  ") + leg_text(leg), 12, TEXT if big else MUTED).pack(
+                anchor="w", padx=14, pady=(4 if i == 0 else 0, 0))
+        bar = ctk.CTkFrame(row, fg_color="transparent")
+        bar.pack(fill="x", padx=10, pady=(6, 10))
+        for txt, url, kind in buttons:
+            if url:
+                SmallBtn(bar, txt, lambda u=url: webbrowser.open(u), kind).pack(side="left", padx=3)
+        return row
+
     def _card(self, w):
         db = self.app.db
         running = self.app.sched.running_id == w["id"]
-        c = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=12, border_width=1,
-                         border_color=ACCENT if running else CARD)
-        c.pack(fill="x", padx=10, pady=7)
+        c = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=14, border_width=1,
+                         border_color=ACCENT if running else LINE)
+        c.pack(fill="x", padx=10, pady=8)
+        c.grid_columnconfigure(0, weight=1)
+
+        # header: switch, name, small action buttons
         top = ctk.CTkFrame(c, fg_color="transparent")
-        top.pack(fill="x", padx=16, pady=(14, 2))
-        sw = ctk.CTkSwitch(top, text="", width=40, progress_color=ACCENT,
-                           command=lambda: self._toggle(w))
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(14, 0))
+        sw = ctk.CTkSwitch(top, text="", width=40, progress_color=ACCENT, command=lambda: self._toggle(w))
         if w["enabled"]:
             sw.select()
         sw.pack(side="left")
-        label(top, w["name"], 15, weight="bold").pack(side="left", padx=(4, 10))
-        mode = "상시" if w["mode"] == "flex" else "날짜 지정"
-        cond = []
+        label(top, w["name"], 16, TEXT if w["enabled"] else MUTED, "bold").pack(side="left", padx=(2, 10))
+        if running:
+            label(top, "● 확인 중", 12, ACCENT, "bold").pack(side="left")
+        SmallBtn(top, "삭제", lambda: self._delete(w), "danger").pack(side="right", padx=(4, 0))
+        SmallBtn(top, "편집", lambda: WatchEditor(self.app, w)).pack(side="right", padx=4)
+        SmallBtn(top, "지금 확인", lambda: self._run(w)).pack(side="right", padx=4)
+
+        mode = "상시 감시" if w["mode"] == "flex" else "날짜 지정"
+        cond = [f"{w['origin']} → {w['destination']} 왕복", mode, f"{w['interval_hours']:g}시간마다"]
         if w.get("outbound_hours"):
             cond.append(f"가는 편 {w['outbound_hours'][0]}~{w['outbound_hours'][1]}시")
         if w.get("return_hours"):
             cond.append(f"오는 편 {w['return_hours'][0]}~{w['return_hours'][1]}시")
         if w.get("include_bag"):
             cond.append("수하물 포함")
-        extra = (" · " + " · ".join(cond)) if cond else ""
-        label(top, f"{w['origin']} → {w['destination']} · {mode} · {w['interval_hours']:g}시간마다{extra}", 12, MUTED).pack(side="left")
+        label(c, "  ·  ".join(cond), 12, MUTED).grid(row=1, column=0, columnspan=2, sticky="w", padx=18, pady=(2, 6))
 
-        best = db.latest_best(w["id"], "calendar" if w["mode"] == "flex" else "best")
-        mid = ctk.CTkFrame(c, fg_color="transparent")
-        mid.pack(fill="x", padx=16, pady=2)
-        if best:
-            label(mid, fmt(best["price"]), 20, ACCENT if running else TEXT, "bold").pack(side="left")
-            dates = f"{best['depart']} ~ {best['ret']}" if best["ret"] else (best["depart"] or "")
-            kind = " · 편도 2장 합계" if w["mode"] == "flex" else ""
-            label(mid, f"  {dates}{kind} · {ago(best['ts'])}", 12, MUTED).pack(side="left")
+        # left: prices
+        left = ctk.CTkFrame(c, fg_color="transparent")
+        left.grid(row=2, column=0, sticky="nsew", padx=(14, 8), pady=(0, 6))
+        names = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
+        any_price = False
+        if w["mode"] == "flex":
+            rt = next(iter(self._latest(w, "best").values()), None)
+            cal = next(iter(self._latest(w, "calendar").values()), None)
+            if rt:
+                any_price = True
+                d = self._detail(rt)
+                links_ = all_links(w["origin"], w["destination"], rt["depart"], rt["ret"], w["adults"])
+                self._price_row(left, "왕복 확인가", GOOD, rt["price"], date_txt(rt["depart"], rt["ret"]),
+                                note_txt(names.get(d.get("source")), d.get("extra"), rt["ts"], "시간·수하물 조건 적용"),
+                                (d.get("extra") or {}).get("legs"),
+                                [("예약 페이지", rt["url"], "primary"), ("네이버", links_["네이버"], "ghost"),
+                                 ("스카이스캐너", links_["스카이스캐너"], "ghost")])
+            if cal:
+                any_price = True
+                d = self._detail(cal)
+                links_ = all_links(w["origin"], w["destination"], cal["depart"], cal["ret"], w["adults"])
+                note = (f"편도 2장 합계: 가는 편 {fmt(d.get('out'))} + 오는 편 {fmt(d.get('back'))}  ·  "
+                        f"시간·수하물 조건 전  ·  {ago(cal['ts'])}")
+                self._price_row(left, "편도 조합 후보", "#6b7280", cal["price"], date_txt(cal["depart"], cal["ret"]),
+                                note, None,
+                                [("왕복으로 검색 (스카이스캐너)", links_["스카이스캐너"], "primary" if not rt else "ghost"),
+                                 ("네이버", links_["네이버"], "ghost"),
+                                 ("가는 편만", d.get("out_url"), "ghost"), ("오는 편만", d.get("back_url"), "ghost")],
+                                big=not rt)
         else:
-            label(mid, "아직 확인 전", 14, MUTED).pack(side="left")
-        if running:
-            label(mid, "확인 중…", 12, ACCENT).pack(side="left", padx=10)
+            latest = self._latest(w, "best")
+            for p in w.get("date_pairs", []):
+                dep, ret = p[0], (p[1] if len(p) > 1 else "")
+                key = f"{dep}|{ret}" + ("|bag" if w.get("include_bag") else "")
+                r = latest.get(key)
+                links_ = all_links(w["origin"], w["destination"], dep, ret, w["adults"])
+                if not r:
+                    row = ctk.CTkFrame(left, fg_color=PANEL, corner_radius=10)
+                    row.pack(fill="x", pady=4)
+                    label(row, f"{date_txt(dep, ret)} · 아직 확인 전", 13, MUTED).pack(anchor="w", padx=14, pady=12)
+                    continue
+                any_price = True
+                d = self._detail(r)
+                ex = d.get("extra") or {}
+                self._price_row(left, "왕복" if ret else "편도", GOOD, r["price"], date_txt(dep, ret),
+                                note_txt(names.get(d.get("source")), ex, r["ts"]),
+                                ex.get("legs"),
+                                [("예약 페이지", r["url"], "primary"), ("네이버", links_["네이버"], "ghost"),
+                                 ("스카이스캐너", links_["스카이스캐너"], "ghost"), ("구글", links_["구글"], "ghost")])
+        if not any_price and w["mode"] == "flex":
+            row = ctk.CTkFrame(left, fg_color=PANEL, corner_radius=10)
+            row.pack(fill="x", pady=4)
+            label(row, "아직 확인 전이에요. '지금 확인'을 누르면 바로 조회해요.", 13, MUTED).pack(anchor="w", padx=14, pady=12)
 
-        logs = [l for l in db.recent_logs(60) if l["watch_id"] == w["id"]][:1]
+        # right: always-visible price trend
+        from . import chart
+        img = chart.render(chart.watch_series(db, w), size=(420, 170), compact=True, bg=(26, 30, 38))
+        cimg = ctk.CTkImage(light_image=img, dark_image=img, size=(420, 170))
+        self._imgs.append(cimg)
+        ch = ctk.CTkLabel(c, image=cimg, text="", cursor="hand2")
+        ch.grid(row=2, column=1, sticky="ne", padx=(0, 14), pady=(4, 6))
+        ch.bind("<Button-1>", lambda _e: ChartWindow(self.app, w))
+        label(c, "그래프를 누르면 크게 보여요", 10, MUTED).grid(row=3, column=1, sticky="e", padx=18)
+
+        # footer: last check status
+        logs = [l for l in db.recent_logs(80) if l["watch_id"] == w["id"]][:1]
+        foot = ctk.CTkFrame(c, fg_color="transparent")
+        foot.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 12))
         if logs:
             l0 = logs[0]
             col = {"error": BAD, "warn": WARN}.get(l0["level"], MUTED)
-            label(c, l0["message"].splitlines()[0][:150], 11, col, wraplength=820, justify="left").pack(
-                anchor="w", padx=16, pady=(2, 0))
-        if w.get("note"):
-            label(c, w["note"], 11, MUTED).pack(anchor="w", padx=16)
-
-        bar = ctk.CTkFrame(c, fg_color="transparent")
-        bar.pack(fill="x", padx=12, pady=(8, 12))
-        Btn(bar, "지금 확인", lambda: self._run(w)).pack(side="left", padx=4)
-        Btn(bar, "편집", lambda: WatchEditor(self.app, w)).pack(side="left", padx=4)
-        Btn(bar, "가격 추이", lambda: ChartWindow(self.app, w)).pack(side="left", padx=4)
-        if best and best.get("url"):
-            Btn(bar, "최근 최저가 열기", lambda: webbrowser.open(best["url"]), width=130).pack(side="left", padx=4)
-        Btn(bar, "삭제", lambda: self._delete(w), "danger", width=60).pack(side="right", padx=4)
+            label(foot, f"마지막 확인 {ago(l0['ts'])}  ·  " + l0["message"].splitlines()[0][:110], 11, col,
+                  wraplength=560, justify="left").pack(anchor="w")
+        elif w.get("note"):
+            label(foot, w["note"], 11, MUTED).pack(anchor="w")
 
     def _toggle(self, w):
         w["enabled"] = not w["enabled"]
@@ -772,6 +921,10 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+        try:
+            backup_before_upgrade()
+        except Exception:
+            pass
         self.s = Settings()
         self.db = DB(DB_PATH)
         self.events: queue.Queue = queue.Queue()
