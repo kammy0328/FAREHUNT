@@ -32,6 +32,7 @@ jobs:
           --icon assets/icon.ico
           --add-data "assets;assets"
           --collect-data customtkinter
+          --collect-data selenium
           --hidden-import pystray._win32
           --hidden-import winotify
           --noconfirm
@@ -41,6 +42,13 @@ jobs:
         run: |
           $p = Start-Process -FilePath dist\FAREHUNT.exe -ArgumentList "--selftest" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
+
+      - name: Naver search test (built exe, real Edge)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\FAREHUNT.exe -ArgumentList "--naver-test","naver_result.json" -Wait -PassThru
+          Get-Content naver_result.json
+          if ($p.ExitCode -ne 0) { throw "naver test failed: $($p.ExitCode)" }
 
       - name: Read version
         id: ver

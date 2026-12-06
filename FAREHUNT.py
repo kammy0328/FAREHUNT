@@ -25,9 +25,32 @@ def selftest() -> int:
     return 0
 
 
+def naver_test(out_path) -> int:
+    """Used by CI: run a real Naver search through the bundled Selenium + Edge and report."""
+    import datetime as dt
+    import json
+    import time
+
+    from farehunt.sources import naver
+    d = (dt.date.today() + dt.timedelta(days=45)).isoformat()
+    r = (dt.date.today() + dt.timedelta(days=49)).isoformat()
+    t = time.time()
+    try:
+        offers = naver.search("SEL", "OSA", d, r)
+        res = {"ok": True, "count": len(offers), "seconds": round(time.time() - t),
+               "cheapest": min((o.price for o in offers), default=None)}
+    except Exception as e:  # noqa: BLE001
+        res = {"ok": False, "error": f"{type(e).__name__}: {e}", "seconds": round(time.time() - t)}
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False)
+    return 0 if res["ok"] and res.get("count") else 1
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         sys.exit(selftest())
+    if "--naver-test" in sys.argv:
+        sys.exit(naver_test(sys.argv[sys.argv.index("--naver-test") + 1]))
     from farehunt.gui import main
 
     main()

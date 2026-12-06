@@ -8,6 +8,8 @@ card-only discounted prices are ignored.
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import time
 
 from .base import Offer, SourceError, UA, make_leg
@@ -120,14 +122,18 @@ def _driver():
         try:
             if kind == "edge":
                 from selenium.webdriver.edge.options import Options
-                o = Options()
+                from selenium.webdriver.edge.service import Service
             else:
                 from selenium.webdriver.chrome.options import Options
-                o = Options()
+                from selenium.webdriver.chrome.service import Service
+            o = Options()
             for a in ("--headless=new", "--window-size=1400,1000", "--disable-gpu", "--lang=ko-KR",
                       "--no-sandbox", f"--user-agent={UA}"):
                 o.add_argument(a)
-            return webdriver.Edge(options=o) if kind == "edge" else webdriver.Chrome(options=o)
+            svc = Service()
+            if sys.platform == "win32":   # no console window flashing up for the driver process
+                svc.creation_flags = subprocess.CREATE_NO_WINDOW
+            return webdriver.Edge(options=o, service=svc) if kind == "edge" else webdriver.Chrome(options=o, service=svc)
         except Exception as e:
             errors.append(f"{kind}: {str(e).splitlines()[0][:120]}")
     raise SourceError("브라우저 실행 실패 (" + " / ".join(errors) + ")")
