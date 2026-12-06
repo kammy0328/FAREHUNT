@@ -119,7 +119,7 @@ class DB:
         )
 
     def calendar(self, watch_id, direction):
-        rows = self._all("SELECT date, price, url FROM calendar WHERE watch_id=? AND direction=?", (watch_id, direction))
+        rows = self._all("SELECT date, price, url, ts FROM calendar WHERE watch_id=? AND direction=?", (watch_id, direction))
         return {r["date"]: r for r in rows}
 
     def clear_calendar(self, watch_id):

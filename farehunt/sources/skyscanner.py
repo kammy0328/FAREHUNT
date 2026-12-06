@@ -63,6 +63,26 @@ def flights_payload(origin, dest, depart, ret="", adults=1, nonstop=False,
     return p
 
 
+TRUSTED_RATING = 4.3     # agents at or above this (with enough reviews) are preferred
+LOW_RATING = 3.5         # agents below this get a warning
+PREFER_WITHIN = 0.03     # pay up to 3% more to book with the airline or a well-rated agent
+
+
+def pick_agent(agents: list[dict]) -> dict | None:
+    """Cheapest seller, unless an airline-direct or well-rated seller is within 3% of it."""
+    priced = [a for a in agents if a.get("price")]
+    if not priced:
+        return None
+    cheapest = min(priced, key=lambda a: a["price"])
+
+    def trusted(a):
+        return a.get("isAirline") or ((a.get("rating") or 0) >= TRUSTED_RATING and (a.get("reviewCount") or 0) >= 50)
+    if trusted(cheapest):
+        return cheapest
+    good = [a for a in priced if trusted(a) and a["price"] <= cheapest["price"] * (1 + PREFER_WITHIN)]
+    return min(good, key=lambda a: a["price"]) if good else cheapest
+
+
 def parse_flights(items, depart, ret) -> list[Offer]:
     out = []
     for it in items:
@@ -73,7 +93,11 @@ def parse_flights(items, depart, ret) -> list[Offer]:
             continue
         agents = it.get("agents") or []
         cheapest = min((a for a in agents if a.get("price")), key=lambda a: a["price"], default=None)
-        url = it.get("bookingUrl") or (cheapest or {}).get("bookingUrl") or it.get("searchUrl", "")
+        chosen = pick_agent(agents)
+        if chosen and cheapest and chosen is not cheapest:
+            price = chosen["price"]
+        url = (chosen or {}).get("bookingUrl") or it.get("bookingUrl") or it.get("searchUrl", "")
+        rating = (chosen or {}).get("rating") if chosen else it.get("cheapestAgentRating")
         airlines = it.get("airlines")
         if isinstance(airlines, list):
             airlines = ", ".join(str(a) for a in airlines)
@@ -112,8 +136,15 @@ def parse_flights(items, depart, ret) -> list[Offer]:
             return_time=it.get("returnDepartAt", "") or "",
             stops=it.get("totalStops"),
             url=url,
-            agent=it.get("cheapestAgent") or (cheapest or {}).get("name", ""),
+            agent=(chosen or {}).get("name") or it.get("cheapestAgent") or "",
             extra={
+                "agent_rating": rating,
+                "agent_reviews": (chosen or {}).get("reviewCount"),
+                "agent_is_airline": bool((chosen or {}).get("isAirline") or it.get("cheapestAgentIsAirline")),
+                "agent_low": rating is not None and rating < LOW_RATING,
+                "cheapest_price": (cheapest or {}).get("price"),
+                "self_transfer": bool(it.get("isSelfTransfer")) and not it.get("isProtectedSelfTransfer"),
+                "refundable": it.get("refundable"),
                 "leg_airlines": leg_airlines,
                 "legs": legs,
                 "searchUrl": it.get("searchUrl", ""),

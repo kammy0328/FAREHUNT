@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.6.3"
+VERSION = "1.7.0"
 
 
 def app_dir() -> Path:
@@ -70,6 +70,8 @@ def new_watch(**kw) -> dict:
         "mega_pct": 30,               # % below recent median and new all-time low -> 역대급
         "sources": {"google": True, "skyscanner": True, "naver": True},
         "interval_hours": 12,
+        "adaptive": True,          # check more often near departure / when prices move
+        "nearby_days": 2,          # fixed dates: also look at ±2 days (one-way calendars)
         "auto_open_on_mega": True,
         "note": "",
     }
@@ -133,7 +135,20 @@ APIFY_PER_DAY = 0.001       # calendar price-day row
 SERPAPI_FREE = 250
 
 
-def estimate_monthly(w: dict) -> dict:
+def calendar_donor(w: dict, others: list[dict] | None) -> dict | None:
+    """Another enabled flex watch (with Skyscanner) on the same route, either direction, whose daily
+    one-way calendars already cover this watch's nearby dates - so they cost nothing extra."""
+    for o in others or []:
+        if o is w or o.get("id") == w.get("id") or o.get("mode") != "flex" or not o.get("enabled"):
+            continue
+        if not o.get("sources", {}).get("skyscanner"):
+            continue
+        if {o["origin"], o["destination"]} == {w["origin"], w["destination"]}:
+            return o
+    return None
+
+
+def estimate_monthly(w: dict, others: list[dict] | None = None) -> dict:
     """Rough monthly usage of one watch: Google searches and Apify dollars."""
     runs = 30 * 24 / max(float(w.get("interval_hours") or 1), 0.5)
     src = w.get("sources", {})
@@ -142,7 +157,8 @@ def estimate_monthly(w: dict) -> dict:
         first = (days * 2 + int(w.get("flex_trip_max", 6))) * APIFY_PER_DAY
         # monitor mode: only changed days are billed; assume ~35% change per day + a few confirm searches
         usd = first + (runs - 1) * days * 2 * 0.35 * APIFY_PER_DAY + 4 * SKY_RESULTS_PER_SEARCH * APIFY_PER_ROW
-        return {"google": 4 if src.get("google") else 0, "apify_usd": round(usd, 2) if src.get("skyscanner") else 0}
+        g = 4 + int(runs * 2)   # one-way combo: outbound + return each run
+        return {"google": g if src.get("google") else 0, "apify_usd": round(usd, 2) if src.get("skyscanner") else 0}
     pairs = max(len(w.get("date_pairs") or []), 1)
     g = int(runs * pairs) if src.get("google") else 0
     per = SKY_RESULTS_PER_SEARCH
@@ -150,6 +166,10 @@ def estimate_monthly(w: dict) -> dict:
     if rh and int(rh[0]) > int(rh[1]) and not src.get("naver"):   # next-day search falls back to Skyscanner
         per += NEXT_DAY_SKY_RESULTS
     usd = runs * pairs * per * APIFY_PER_ROW if src.get("skyscanner") else 0
+    if src.get("skyscanner") and int(w.get("nearby_days", 2)) > 0 and not calendar_donor(w, others):
+        # own one-way calendars around the dates, refreshed once a day in monitor mode (changed days only)
+        span = 2 * (len(w.get("date_pairs") or []) * (2 * int(w.get("nearby_days", 2)) + 1))
+        usd += (span + 29 * span * 0.35) * APIFY_PER_DAY
     return {"google": g, "apify_usd": round(usd, 2)}
 
 

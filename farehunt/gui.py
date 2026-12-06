@@ -20,7 +20,7 @@ from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERS
 from .db import DB
 from .engine import Engine, fmt
 from .links import all_links
-from . import airlines, anim, places
+from . import airlines, anim, i18n, places
 from .pickers import DateRangePicker, PlacePicker
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
@@ -53,8 +53,7 @@ def resource(rel: str) -> str:
 
 
 def font(size=13, weight="normal"):
-    fam = "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR"
-    return ctk.CTkFont(family=fam, size=size, weight=weight)
+    return ctk.CTkFont(family=FAM, size=size, weight=weight)
 
 
 def ago(ts):
@@ -359,6 +358,14 @@ class WatchEditor(ctk.CTkToplevel):
         self.o_int = self._menu(f, [f"{x}시간마다" for x in self.INTERVALS] + ([] if iv in self.INTERVALS else [f"{iv}시간마다"]),
                                 f"{iv}시간마다", 130)
         self.o_int.pack(side="left")
+        self.v_adapt = ctk.BooleanVar(value=w.get("adaptive", True))
+        ctk.CTkCheckBox(f, text="자동 주기 조절", variable=self.v_adapt, font=font(12), fg_color=ACCENT,
+                        hover_color=ACCENT_HI).pack(side="left", padx=(14, 0))
+        label(s, "출발이 가깝거나 가격이 자주 바뀌면 더 자주, 조용하면 덜 확인해요", 11, FAINT).pack(anchor="w", pady=(4, 0))
+        self.v_near = ctk.BooleanVar(value=int(w.get("nearby_days", 2)) > 0)
+        self.cb_near = ctk.CTkCheckBox(s, text="주변 날짜도 확인 (±2일)", variable=self.v_near, font=font(12),
+                                       fg_color=ACCENT, hover_color=ACCENT_HI)
+        self.cb_near.pack(anchor="w", pady=(8, 0))
         self.l_cost = label(s, "", 11, MUTED, justify="left", wraplength=580)
         self.l_cost.pack(anchor="w", pady=(8, 0))
 
@@ -505,6 +512,8 @@ class WatchEditor(ctk.CTkToplevel):
         w["sources"] = {k: v.get() for k, v in self.v_src.items()}
         w["interval_hours"] = float(self.o_int.get().replace("시간마다", ""))
         w["auto_open_on_mega"] = self.v_open.get()
+        w["adaptive"] = self.v_adapt.get()
+        w["nearby_days"] = 2 if self.v_near.get() else 0
         w["name"] = self.e_name.get().strip() or self._auto_name(w["origin"], w["destination"], w["mode"])
         w["note"] = self.e_note.get().strip()
         return w
@@ -522,7 +531,7 @@ class WatchEditor(ctk.CTkToplevel):
             w = self._collect()
         except Exception:
             return
-        c = estimate_monthly(w)
+        c = estimate_monthly(w, self.app.s.watches())
         txt = f"예상 월 사용량 · 구글 {c['google']}회 / 무료 {SERPAPI_FREE}회 · Apify 약 ${c['apify_usd']:.2f} (매달 무료 $5)"
         self.l_cost.configure(text=txt, text_color=WARN if c["google"] > SERPAPI_FREE or c["apify_usd"] > 5 else MUTED)
 
@@ -567,7 +576,8 @@ class ChartWindow(ctk.CTkToplevel):
         anim.fade_in(self)
         self.configure(fg_color=BG)
         self.transient(app)
-        img = chart.render(chart.watch_series(app.db, w), w["name"], chart.subtitle(w), scale=max(2, round(UI["s"] * 2)))
+        img = chart.render(chart.watch_series(app.db, w), w["name"], chart.subtitle(w), scale=max(2, round(UI["s"] * 2)),
+                           tr=chart_tr())
         cimg = ctk.CTkImage(light_image=img, dark_image=img, size=(960, 440))
         ctk.CTkLabel(self, image=cimg, text="").pack(padx=12, pady=12)
         self._img = cimg
@@ -583,6 +593,20 @@ class ChartWindow(ctk.CTkToplevel):
 # ---------------------------------------------------------------- light-weight widgets for the cards
 # Plain tk widgets (not canvas-drawn CTk ones) keep resizing and refreshing fast.
 FAM = "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR"
+
+
+def set_family():
+    """Korean UI: Malgun Gothic. Japanese UI: Yu Gothic UI (Windows finds Hangul in fallback fonts)."""
+    global FAM
+    if i18n.lang() == "ja":
+        FAM = "Yu Gothic UI" if sys.platform == "win32" else "Noto Sans CJK JP"
+    else:
+        FAM = "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR"
+    _FONTS.clear()
+
+
+def chart_tr():
+    return i18n.tr if i18n.lang() == "ja" else None
 PITCH_COLOR = {"좁음": BAD, "평균": MUTED, "넓음": GOOD}
 SRC_NAME = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
 
@@ -842,6 +866,7 @@ class CardCanvas:
             _, _, h = self.text(x, y, f"운임 {ex['base']:,.0f}원 + 위탁수하물 {ex['bag']:,.0f}원", 9, FAINT)
             y += h
         y = self.legs(x, y + px(10), ex.get("legs"))
+        y = self.insights(x, y + px(4), maxw, d, r["url"] or links_["스카이스캐너"])
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=r["url"] or links_["스카이스캐너"]: webbrowser.open(u), True)
         alts = [a for a in d.get("alts") or [] if a.get("price") != r["price"] or a.get("url") != r["url"]]
         if alts:
@@ -971,7 +996,7 @@ class CardCanvas:
         y += max(nh, th) + px(8)
 
         cond = [f"{places.describe(w['origin'])} → {places.describe(w['destination'])}",
-                "상시 감시" if w["mode"] == "flex" else "날짜 지정", f"{w['interval_hours']:g}시간마다"]
+                "상시 감시" if w["mode"] == "flex" else "날짜 지정", self._interval_txt()]
         if w.get("outbound_hours"):
             cond.append(f"가는 편 {w['outbound_hours'][0]}~{w['outbound_hours'][1]}시")
         if w.get("return_hours"):
@@ -1028,7 +1053,7 @@ class CardCanvas:
 
         # chart
         from . import chart
-        img = chart.render(chart.watch_series(db, w), size=(380, 160), compact=True, bg=(21, 23, 28),
+        img = chart.render(chart.watch_series(db, w), size=(380, 160), compact=True, bg=(21, 23, 28), tr=chart_tr(),
                            scale=max(2, round(UI["s"] * 2)))
         photo = ImageTk.PhotoImage(img.resize((chart_w, chart_h), Image.LANCZOS))
         page._imgs.append(photo)
@@ -1060,6 +1085,59 @@ class CardCanvas:
             page.just_done.discard(w["id"])
             canvas_tween(self.cv, bg, "outline", GOOD, LINE, 1100)
         return self.cv
+
+    def _interval_txt(self):
+        base = float(self.w["interval_hours"])
+        try:
+            eff = self.app.engine.effective_interval(self.w)
+        except Exception:  # noqa: BLE001
+            eff = base
+        return f"{base:g}시간마다" + (f" (지금은 {eff:g}시간)" if abs(eff - base) > 0.05 else "")
+
+    def insights(self, x, y, maxw, d, url_fallback):
+        """Buy/wait signal, seller warnings, a better-value pick and cheaper nearby dates."""
+        ex = d.get("extra") or {}
+        chips = []
+        sg = d.get("signal")
+        if sg:
+            col = {"good": (GOOD, GOOD_BG), "warn": (WARN, WARN_BG)}.get(sg.get("level"), (MUTED, CARD_HI))
+            chips.append((sg["label"], *col, sg.get("reason", "")))
+        if ex.get("agent_is_airline"):
+            chips.append(("항공사 직판", GOOD, GOOD_BG, ""))
+        elif ex.get("agent_rating"):
+            r_ = ex["agent_rating"]
+            if ex.get("agent_low"):
+                chips.append((f"판매처 평점 {r_:.1f}", BAD, BAD_BG, "판매처 평점 낮음"))
+            else:
+                chips.append((f"판매처 평점 {r_:.1f}", MUTED, CARD_HI, ""))
+        if ex.get("self_transfer"):
+            chips.append(("자체 환승", BAD, BAD_BG, ""))
+        if chips:
+            cx = x
+            reason = ""
+            for t_, fg, bg_, why in chips:
+                w_, h_ = self.chip(cx, y, t_, fg, bg_)
+                cx += w_ + px(6)
+                reason = reason or why
+            if reason and chips[0][3]:
+                self.text(cx + px(4), y + px(2), chips[0][3], 9, FAINT)
+            y += h_ + px(8)
+        vp = d.get("value_pick")
+        if vp:
+            fl = " / ".join(l.get("flight") or l.get("airline", "") for l in vp.get("legs") or [])
+            _, lw, lh = self.text(x, y, "가성비 추천", 9, ACCENT, True)
+            txt = f"   {fl}  {fmt(vp['price'])}  (+{vp['extra_cost']:,.0f}원 · {', '.join(vp.get('why') or [])})"
+            _, tw, _ = self.text(x + lw, y, txt, 9, MUTED, width=maxw - lw - px(80))
+            self.link(x + maxw, y, "예약하기 ›", lambda u=vp.get("url") or url_fallback: webbrowser.open(u),
+                      ACCENT, ACCENT_HI, 9, True, anchor="ne")
+            y += lh + px(6)
+        nb = d.get("nearby")
+        if nb:
+            _, lw, lh = self.text(x, y, "주변 날짜", 9, ACCENT, True)
+            self.text(x + lw, y, f"   {date_txt(nb['dep'], nb['ret'])} 이면 약 {nb['save']:,.0f}원 더 저렴 (편도 최저가 기준)", 9, MUTED)
+            self.link(x + maxw, y, "열기 ›", lambda u=nb.get("url"): webbrowser.open(u), ACCENT, ACCENT_HI, 9, True, anchor="ne")
+            y += lh + px(6)
+        return y
 
     def _round_pts(self, x1, y1, x2, y2, r):
         return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
@@ -1223,8 +1301,8 @@ class WatchesPage(ctk.CTkFrame):
             c.destroy()
         self._imgs = []
         ws = self.app.s.watches()
-        tot_g = sum(estimate_monthly(w)["google"] for w in ws if w["enabled"])
-        tot_a = sum(estimate_monthly(w)["apify_usd"] for w in ws if w["enabled"])
+        tot_g = sum(estimate_monthly(w, ws)["google"] for w in ws if w["enabled"])
+        tot_a = sum(estimate_monthly(w, ws)["apify_usd"] for w in ws if w["enabled"])
         over = tot_g > SERPAPI_FREE or tot_a > 5
         self.l_usage.configure(
             text=f"감시 {sum(1 for w in ws if w['enabled'])}개 실행 중  ·  예상 월 사용량 구글 {tot_g}/{SERPAPI_FREE}회, Apify ${tot_a:.2f}/$5",
@@ -1426,7 +1504,7 @@ class WatchesPage(ctk.CTkFrame):
 
     def _delete(self, w):
         d = ctk.CTkInputDialog(text=f"'{w['name']}' 감시를 삭제할까요?\n삭제하려면 '삭제'라고 입력하세요.", title="삭제 확인")
-        if (d.get_input() or "").strip() == "삭제":
+        if (d.get_input() or "").strip() in ("삭제", "削除"):
             self.app.s.delete_watch(w["id"])
             self.refresh()
 
@@ -1621,8 +1699,10 @@ class SettingsPage(ctk.CTkFrame):
         self.v_toast = ctk.BooleanVar(value=s.get("toast", True))
         self.v_auto = ctk.BooleanVar(value=autostart_enabled())
         self.v_min = ctk.BooleanVar(value=s.get("start_minimized", False))
+        self.v_bar = ctk.BooleanVar(value=s.get("custom_titlebar", True))
         for v, t in ((self.v_toast, "윈도우 알림 띄우기"), (self.v_auto, "윈도우 시작할 때 자동 실행 (트레이로)"),
-                     (self.v_min, "실행하면 트레이로 바로 숨기기")):
+                     (self.v_min, "실행하면 트레이로 바로 숨기기"),
+                     (self.v_bar, "앱 디자인 제목 표시줄 (닫기·최대화 버튼 통합)")):
             ctk.CTkCheckBox(c, text=t, variable=v, font=font(12), fg_color=ACCENT,
                             hover_color=ACCENT_HI).pack(anchor="w", padx=16, pady=(0, 10))
         f = ctk.CTkFrame(c, fg_color="transparent")
@@ -1665,6 +1745,9 @@ class SettingsPage(ctk.CTkFrame):
             self._msg(str(e), BAD)
             return
         s.set("start_minimized", self.v_min.get())
+        if self.v_bar.get() != s.get("custom_titlebar", True):
+            s.set("custom_titlebar", self.v_bar.get())
+            self._msg("제목 표시줄은 다시 실행하면 바뀌어요", MUTED)
         new_scale = int(self.o_scale.get().rstrip("%")) / 100
         if abs(new_scale - float(s.get("ui_scale", 1.0))) > 0.001:
             s.set("ui_scale", new_scale)
@@ -1714,10 +1797,14 @@ class SettingsPage(ctk.CTkFrame):
 class App(ctk.CTk):
     def __init__(self, minimized=False):
         ctk.set_appearance_mode("dark")
+        boot = Settings()
         try:
-            ctk.set_widget_scaling(float(Settings().get("ui_scale", 1.0)))
+            ctk.set_widget_scaling(float(boot.get("ui_scale", 1.0)))
         except Exception:
             pass
+        i18n.set_lang(boot.get("lang", "ko"))
+        i18n.install()
+        set_family()
         super().__init__(fg_color=BG)
         self.title(f"{APP_NAME}  ·  항공권 특가 감시")
         self.geometry("1080x720")
@@ -1737,18 +1824,50 @@ class App(ctk.CTk):
         self.engine = Engine(self.s, self.db, on_event=lambda k, d: self.events.put((k, d)),
                              icon_path=resource("assets/icon.png"))
         self.sched = Scheduler(self.s, self.db, self.engine)
+        UI["s"] = ctk.ScalingTracker.get_widget_scaling(self)
 
-        side = ctk.CTkFrame(self, fg_color=BG, width=200, corner_radius=0)
+        self.frameless = (sys.platform == "win32" or os.environ.get("FAREHUNT_FRAMELESS") == "1") \
+            and bool(self.s.get("custom_titlebar", True))
+        self.maximized = False
+        self._normal_geo = None
+        if self.frameless:
+            self.overrideredirect(True)
+        self.current = None
+        self._build_ui()
+        if self.frameless:
+            self.after(0, self._win_frameless_fix)
+
+        anim.fade_in(self, 260)
+        self.tray = None
+        self.protocol("WM_DELETE_WINDOW", self.hide)
+        self._start_tray()
+        self.sched.start()
+        self.after(500, self._poll)
+        self.after(30000, self._tick)
+        if minimized or self.s.get("start_minimized"):
+            self.after(200, self.hide)
+        else:
+            self._intro()
+
+    # ---------------------------------------------------------------- layout
+    def _build_ui(self):
+        self.top = tk.Frame(self, bg=BG, height=px(38))
+        self.top.pack(side="top", fill="x")
+        self.top.pack_propagate(False)
+        self._build_titlebar(self.top)
+        self.body = tk.Frame(self, bg=BG)
+        self.body.pack(side="top", fill="both", expand=True)
+
+        side = ctk.CTkFrame(self.body, fg_color=BG, width=200, corner_radius=0)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-        ctk.CTkFrame(self, fg_color=LINE, width=1, corner_radius=0).pack(side="left", fill="y")
-        UI["s"] = ctk.ScalingTracker.get_widget_scaling(self)
+        ctk.CTkFrame(self.body, fg_color=LINE, width=1, corner_radius=0).pack(side="left", fill="y")
         logo = tk.Frame(side, bg=BG)
-        logo.pack(anchor="w", padx=px(24), pady=px((28, 0)))
+        logo.pack(anchor="w", padx=px(24), pady=px((6, 0)))
         tk.Label(logo, text="FARE", font=F(15, True), fg=TEXT, bg=BG, padx=0).pack(side="left")
         tk.Label(logo, text="HUNT", font=F(15, True), fg=ACCENT, bg=BG, padx=0).pack(side="left")
         tk.Label(side, text="항공권 특가 감시", font=F(9), fg=FAINT, bg=BG).pack(anchor="w", padx=px(24), pady=px((2, 28)))
-        self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.main = ctk.CTkFrame(self.body, fg_color=BG, corner_radius=0)
         self.main.pack(side="left", fill="both", expand=True)
 
         self.pages = {"감시 목록": WatchesPage(self), "특가 공지": SalesPage(self),
@@ -1767,50 +1886,271 @@ class App(ctk.CTk):
 
         bottom = ctk.CTkFrame(side, fg_color="transparent")
         bottom.pack(side="bottom", fill="x", padx=16, pady=16)
-        self.l_status = label(bottom, "●  감시 중", 12, GOOD)
+        self.l_status = label(bottom, "●  일시정지" if self.sched.paused else "●  감시 중", 12,
+                              WARN if self.sched.paused else GOOD)
         self.l_status.pack(anchor="w")
-        self.b_pause = Btn(bottom, "일시정지", self._pause, width=170)
+        self.b_pause = Btn(bottom, "다시 시작" if self.sched.paused else "일시정지", self._pause, width=170)
         self.b_pause.pack(anchor="w", pady=(8, 0))
         self.l_toast = label(bottom, "", 11, MUTED, wraplength=170, justify="left")
         self.l_toast.pack(anchor="w", pady=(8, 0))
-
-        anim.fade_in(self, 260)
+        if self.frameless:
+            self._build_grips()
+        cur = self.current
         self.current = None
-        self.show("감시 목록" if (self.s.get("apify_token") or self.s.get("serpapi_key")) else "설정")
-        self.tray = None
-        self.protocol("WM_DELETE_WINDOW", self.hide)
-        self._start_tray()
-        self.sched.start()
-        self.after(500, self._poll)
-        self.after(30000, self._tick)
-        if minimized or self.s.get("start_minimized"):
-            self.after(200, self.hide)
+        self.show(cur or ("감시 목록" if (self.s.get("apify_token") or self.s.get("serpapi_key")) else "설정"))
+
+    # ---------------------------------------------------------------- title bar
+    def _build_titlebar(self, bar):
+        """App-styled title bar: drag to move, double-click to maximize, KR/JP, minimize / maximize / close."""
+        left = tk.Frame(bar, bg=BG)
+        left.pack(side="left", fill="both", expand=True)
+        tk.Label(left, text=f"FAREHUNT  {VERSION}", font=F(8, True), fg=FAINT, bg=BG).pack(side="left", padx=px(16))
+        for wdg in (bar, left) + tuple(left.winfo_children()):
+            wdg.bind("<ButtonPress-1>", self._drag_start)
+            wdg.bind("<B1-Motion>", self._drag_move)
+            wdg.bind("<Double-Button-1>", lambda _e: self.toggle_max())
+        right = tk.Frame(bar, bg=BG)
+        right.pack(side="right", fill="y")
+        if self.frameless:
+            self._winbtn(right, "close", self.hide, "#e5484d", "닫기 (트레이로)").pack(side="right", fill="y")
+            self._winbtn(right, "max", self.toggle_max, CARD_HI, "최대화").pack(side="right", fill="y")
+            self._winbtn(right, "min", self.minimize, CARD_HI, "최소화").pack(side="right", fill="y")
+        self._lang_toggle(right).pack(side="right", padx=px((0, 14)), pady=px(7))
+
+    def _lang_toggle(self, parent):
+        """KR / JP pill: switches the screen language and rebuilds the window in place."""
+        h = px(24)
+        f = tk.Frame(parent, bg=LINE, padx=1, pady=1)
+        inner = tk.Frame(f, bg=PANEL)
+        inner.pack(fill="both", expand=True)
+        for code, txt in (("ko", "KR"), ("ja", "JP")):
+            on = i18n.lang() == code
+            b = tk.Label(inner, text=txt, font=F(8, True), fg="#ffffff" if on else FAINT, bg=ACCENT if on else PANEL,
+                         padx=px(9), pady=0, cursor="hand2", height=1)
+            b.pack(side="left", fill="y", padx=1, pady=1)
+            if not on:
+                anim.hover(b, "fg", FAINT, TEXT)
+                b.bind("<Button-1>", lambda _e, c=code: self.switch_lang(c))
+        return f
+
+    def _winbtn(self, parent, kind, cmd, hover_bg, tip=""):
+        w, h = px(46), px(38)
+        cv = tk.Canvas(parent, width=w, height=h, bg=BG, highlightthickness=0, bd=0, cursor="hand2")
+        cx, cy, r = w / 2, h / 2, px(5)
+        lw = max(1, px(1))
+        if kind == "close":
+            items = [cv.create_line(cx - r, cy - r, cx + r + 1, cy + r + 1, fill=MUTED, width=lw),
+                     cv.create_line(cx - r, cy + r, cx + r + 1, cy - r - 1, fill=MUTED, width=lw)]
+        elif kind == "min":
+            items = [cv.create_line(cx - r, cy, cx + r + 1, cy, fill=MUTED, width=lw)]
         else:
-            self._intro()
+            items = [cv.create_rectangle(cx - r, cy - r, cx + r, cy + r, outline=MUTED, width=lw)]
+            self._max_cv = (cv, items[0], cx, cy, r, lw)
+        cv._kind = kind
+
+        def enter(_e):
+            anim.tween_color(cv, "bg", hover_bg, 120)
+            for it in items:
+                cv.itemconfigure(it, **({"fill": "#ffffff"} if cv.type(it) == "line" else {"outline": TEXT}))
+
+        def leave(_e):
+            anim.tween_color(cv, "bg", BG, 160)
+            for it in items:
+                cv.itemconfigure(it, **({"fill": MUTED} if cv.type(it) == "line" else {"outline": MUTED}))
+        cv.bind("<Enter>", enter)
+        cv.bind("<Leave>", leave)
+        cv.bind("<ButtonRelease-1>", lambda e: cmd() if 0 <= e.x < w and 0 <= e.y < h else None)
+        return cv
+
+    def _update_max_icon(self):
+        if not getattr(self, "_max_cv", None):
+            return
+        cv, it, cx, cy, r, lw = self._max_cv
+        for extra in cv.find_withtag("restore2"):
+            cv.delete(extra)
+        if self.maximized:   # two overlapping squares = restore
+            cv.coords(it, cx - r, cy - r + px(2), cx + r - px(2), cy + r)
+            cv.create_line(cx - r + px(2), cy - r, cx + r, cy - r, cx + r, cy + r - px(2), fill=MUTED, width=lw,
+                           tags=("restore2",))
+        else:
+            cv.coords(it, cx - r, cy - r, cx + r, cy + r)
+
+    def _build_grips(self):
+        g = px(5)
+        specs = (("e", dict(relx=1, x=-g, y=0, width=g, relheight=1), "sb_h_double_arrow"),
+                 ("w", dict(x=0, y=0, width=g, relheight=1), "sb_h_double_arrow"),
+                 ("s", dict(x=0, rely=1, y=-g, relwidth=1, height=g), "sb_v_double_arrow"),
+                 ("se", dict(relx=1, rely=1, x=-px(12), y=-px(12), width=px(12), height=px(12)), "size_nw_se" if sys.platform == "win32" else "bottom_right_corner"))
+        self._grips = []
+        for edge, place, cur in specs:
+            f = tk.Frame(self, bg=BG, cursor=cur)
+            f.place(**place)
+            f.bind("<ButtonPress-1>", lambda e, ed=edge: self._resize_start(e, ed))
+            f.bind("<B1-Motion>", self._resize_move)
+            self._grips.append(f)
+
+    def _raise_grips(self):
+        for f in getattr(self, "_grips", []):
+            f.tk.call("raise", f._w)
+
+    # window moves/resizes work in real screen pixels, so CTk's own geometry scaling is bypassed
+    def _geo(self, s):
+        tk.Wm.wm_geometry(self, s)
+
+    def _drag_start(self, e):
+        self._drag = (e.x_root, e.y_root, self.winfo_x(), self.winfo_y())
+
+    def _drag_move(self, e):
+        if not getattr(self, "_drag", None):
+            return
+        x0, y0, wx, wy = self._drag
+        if self.maximized:
+            if abs(e.x_root - x0) + abs(e.y_root - y0) < px(6):
+                return
+            rel = (e.x_root - self.winfo_x()) / max(self.winfo_width(), 1)
+            self.toggle_max()
+            self.update_idletasks()
+            wx, wy = int(e.x_root - self.winfo_width() * rel), e.y_root - px(14)
+            self._drag = (e.x_root, e.y_root, wx, wy)
+            x0, y0 = e.x_root, e.y_root
+        self._geo(f"+{wx + e.x_root - x0}+{wy + e.y_root - y0}")
+
+    def _resize_start(self, e, edge):
+        self._rs = (edge, e.x_root, e.y_root, self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height())
+
+    def _resize_move(self, e):
+        edge, x0, y0, wx, wy, ww, wh = self._rs
+        dx, dy = e.x_root - x0, e.y_root - y0
+        mw, mh = px(900), px(600)
+        x, w, h = wx, ww, wh
+        if "e" in edge:
+            w = max(mw, ww + dx)
+        if edge == "w":
+            w = max(mw, ww - dx)
+            x = wx + ww - w
+        if "s" in edge:
+            h = max(mh, wh + dy)
+        self.maximized = False
+        self._geo(f"{w}x{h}+{x}+{wy}")
+
+    def _work_area(self):
+        """Usable area (without the taskbar) of the monitor the window is on."""
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                mon = ctypes.windll.user32.MonitorFromWindow(hwnd, 2)
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                ctypes.windll.user32.GetMonitorInfoW(mon, ctypes.byref(mi))
+                r = mi.rcWork
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+            except Exception:  # noqa: BLE001
+                pass
+        return 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+
+    def toggle_max(self):
+        if not self.frameless:
+            self.state("normal" if self.state() == "zoomed" else "zoomed")
+            return
+        if self.maximized:
+            self._geo(self._normal_geo or "1080x720+100+80")
+            self.maximized = False
+        else:
+            self._normal_geo = f"{self.winfo_width()}x{self.winfo_height()}+{self.winfo_x()}+{self.winfo_y()}"
+            x, y, w, h = self._work_area()
+            self._geo(f"{w}x{h}+{x}+{y}")
+            self.maximized = True
+        self._update_max_icon()
+
+    def minimize(self):
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.user32.ShowWindow(ctypes.windll.user32.GetParent(self.winfo_id()), 6)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        self.iconify()
+
+    def _win_frameless_fix(self):
+        """A borderless Tk window has no taskbar button by default; give it one (and Win11 round corners)."""
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            hwnd = u.GetParent(self.winfo_id())
+            ex = u.GetWindowLongW(hwnd, -20)
+            u.SetWindowLongW(hwnd, -20, (ex & ~0x80) | 0x40000)          # -TOOLWINDOW +APPWINDOW
+            st = u.GetWindowLongW(hwnd, -16)
+            u.SetWindowLongW(hwnd, -16, st | 0x20000 | 0x80000)          # MINIMIZEBOX | SYSMENU
+            try:
+                pref = ctypes.c_int(2)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+            except Exception:  # noqa: BLE001
+                pass
+            self.withdraw()
+            self.after(10, self.deiconify)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------------------------------------------------------------- language
+    def switch_lang(self, lang):
+        if lang == i18n.lang():
+            return
+        self.s.set("lang", lang)
+
+        def rebuild():
+            i18n.set_lang(lang)
+            set_family()
+            for t in list(self.winfo_children()):
+                if isinstance(t, tk.Toplevel):
+                    t.destroy()
+            for wdg in (self.top, self.body, *getattr(self, "_grips", [])):
+                wdg.destroy()
+            self._max_cv = None
+            self._build_ui()
+            self._update_max_icon()
+            self.title(f"{APP_NAME}  ·  항공권 특가 감시")
+            anim.fade_in(self, 220)
+        anim.fade_out(self, rebuild, 140)
 
     # ---------------------------------------------------------------- intro
     def _intro(self, total_ms=1500):
-        """Logo fades in, a flight path draws itself with a small plane, then everything fades away."""
+        """Logo fades in, a flight path draws itself with a small plane, then everything fades away.
+        Positions follow the live canvas size, so it stays centered while the window is still being laid out."""
         cv = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0)
         cv.place(x=0, y=0, relwidth=1, relheight=1)
         cv.tk.call("raise", cv._w)  # Canvas.lift() means raising a canvas item, so use Tk's raise
-        self.update_idletasks()
-        W, H = max(self.winfo_width(), 600), max(self.winfo_height(), 400)
-        cx, cy = W / 2, H / 2 - px(10)
-        fare = cv.create_text(cx, cy, text="FARE", font=F(30, True), fill=BG, anchor="e")
-        hunt = cv.create_text(cx, cy, text="HUNT", font=F(30, True), fill=BG, anchor="w")
-        sub = cv.create_text(cx, cy + px(38), text="항공권 특가 감시", font=F(10), fill=BG)
+        fare = cv.create_text(0, 0, text="FARE", font=F(30, True), fill=BG, anchor="e")
+        hunt = cv.create_text(0, 0, text="HUNT", font=F(30, True), fill=BG, anchor="w")
+        sub = cv.create_text(0, 0, text="항공권 특가 감시", font=F(10), fill=BG)
         half = px(130)
-        ly = cy + px(68)
-        track = cv.create_line(cx - half, ly, cx + half, ly, fill=BG, width=max(1, px(1)))
-        path = cv.create_line(cx - half, ly, cx - half, ly, fill=ACCENT, width=max(2, px(2)), capstyle="round")
+        track = cv.create_line(0, 0, 1, 0, fill=BG, width=max(1, px(1)))
+        path = cv.create_line(0, 0, 1, 0, fill=ACCENT, width=max(2, px(2)), capstyle="round")
         sz = px(7)
         plane = cv.create_polygon(0, 0, 0, 0, 0, 0, fill=BG, outline="")
         steps = total_ms // anim.FRAME_MS
+        # FARE/HUNT are anchored at the middle; shift so the whole word is centred despite unequal widths
+        fw, hw = cfont(30, True).measure("FARE"), cfont(30, True).measure("HUNT")
+        shift = (fw - hw) / 2
 
         def frame(i=0):
             if not cv.winfo_exists():
                 return
+            W, H = cv.winfo_width(), cv.winfo_height()
+            if W < 50 or H < 50:
+                W, H = self.winfo_width(), self.winfo_height()
+            cx, cy = W / 2, H / 2 - px(34)
+            ly = cy + px(68)
+            cv.coords(fare, cx + shift, cy)
+            cv.coords(hunt, cx + shift, cy)
+            cv.coords(sub, cx, cy + px(38))
+            cv.coords(track, cx - half, ly, cx + half, ly)
             t = i * anim.FRAME_MS
             a_in = anim.ease_out(min(t / 350, 1))
             a_out = 1 - anim.ease_out(min(max(t - (total_ms - 380), 0) / 380, 1))
@@ -1830,7 +2170,7 @@ class App(ctk.CTk):
                 cv.after(anim.FRAME_MS, frame, i + 1)
             else:
                 cv.destroy()
-        frame()
+        self.after(30, frame)
 
     # ---------------------------------------------------------------- nav / status
     def show(self, name):
@@ -1843,6 +2183,7 @@ class App(ctk.CTk):
             anim.tween_color(bar, "bg", ACCENT if on else BG, 180)
         p = self.pages[name]
         p.pack(fill="both", expand=True)
+        self._raise_grips()
         if hasattr(p, "refresh"):
             p.refresh()
 

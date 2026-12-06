@@ -78,7 +78,7 @@ class Scheduler(threading.Thread):
                     for w in self.s.watches():
                         if self._stop.is_set() or not self._manual.empty():
                             break
-                        if w.get("enabled") and self.due(self.db.last_run(w["id"]), float(w["interval_hours"])):
+                        if w.get("enabled") and self.due(self.db.last_run(w["id"]), self._interval(w)):
                             self._run(w["id"])
                     if self.summary_due():
                         self._run(SUMMARY_ID)
@@ -88,3 +88,9 @@ class Scheduler(threading.Thread):
             except Exception as e:  # never let the loop die
                 self.db.log(None, "error", f"스케줄러 오류: {e}")
             self._stop.wait(self.tick)
+
+    def _interval(self, w) -> float:
+        try:
+            return float(self.engine.effective_interval(w))
+        except Exception:  # noqa: BLE001
+            return float(w["interval_hours"])

@@ -9,8 +9,8 @@ import time
 import traceback
 from typing import Callable
 
-from . import airlines, baggage, chart, detector, links, notify
-from .config import NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
+from . import airlines, baggage, chart, detector, links, notify, value
+from .config import calendar_donor, NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
 from .sources.base import Offer, SourceError, passes_time_filter
@@ -138,6 +138,20 @@ class Engine:
         self.on_event = on_event or (lambda kind, data: None)
         self.icon_path = icon_path
         self.fail_counts: dict[tuple[str, str], int] = {}
+        self._serp_cache: tuple[float, int | None] = (0.0, None)
+
+    GOOGLE_RESERVE = 80   # extra Google searches (one-way combos, re-checks, faster checks) only above this
+
+    def google_spare(self) -> bool:
+        """True when the free Google quota has room for optional searches. Unknown counts as yes."""
+        ts, left = self._serp_cache
+        if time.time() - ts > 6 * 3600:
+            try:
+                left = self.src.serp_left()
+            except Exception:  # noqa: BLE001
+                left = None
+            self._serp_cache = (time.time(), left)
+        return left is None or left >= self.GOOGLE_RESERVE
 
     # ------------------------------------------------------------------ helpers
     def _log(self, wid, level, msg):
@@ -278,7 +292,8 @@ class Engine:
 
     @staticmethod
     def _best(offers: list[Offer]) -> Offer | None:
-        return min(offers, key=lambda o: o.price, default=None)
+        safe = [o for o in offers if not o.extra.get("self_transfer")] or offers
+        return min(safe, key=lambda o: o.price, default=None)
 
     @staticmethod
     def _per_source_min(offers):
@@ -294,7 +309,7 @@ class Engine:
 
     # ------------------------------------------------------------------ alerts
     def _fire(self, w, key, verdict: detector.Verdict, best: Offer, compare: dict[str, Offer],
-              extra_lines: list[str] | None = None, combo: dict | None = None):
+              extra_lines: list[str] | None = None, combo: dict | None = None, extras: dict | None = None):
         last = self.db.last_alert(w["id"], key)
         if not detector.should_alert(last, verdict.tier, best.price, now=time.time()):
             return False
@@ -343,6 +358,20 @@ class Engine:
         others = [f"{SOURCE_NAMES.get(k, k)} {fmt(v.price)}" for k, v in compare.items() if v is not best]
         if others:
             lines.append("🔎 다른 사이트 · " + " · ".join(others))
+        if best.extra.get("agent_rating"):
+            r_ = best.extra["agent_rating"]
+            lines.append(f"⭐ 판매처 평점 {r_:.1f}" + (" (낮음, 예약 전 확인 권장)" if best.extra.get("agent_low") else ""))
+        ex = extras or {}
+        if ex.get("signal"):
+            sg = ex["signal"]
+            lines.append(f"🧭 {sg['label']} · {sg['reason']}")
+        if ex.get("nearby"):
+            nb = ex["nearby"]
+            lines.append(f"📆 주변 날짜 {day_txt(nb['dep'])} → {day_txt(nb['ret'])} 이면 약 {fmt(nb['save'])} 더 저렴 (편도 최저가 기준)")
+        if ex.get("value_pick"):
+            vp = ex["value_pick"]
+            fl = " / ".join(l.get("flight") or l.get("airline", "") for l in vp.get("legs") or [])
+            lines.append(f"💡 가성비 추천 {html.escape(fl)} {fmt(vp['price'])} (+{vp['extra_cost']:,.0f}원 · {', '.join(vp['why'])})")
         lines += extra_lines or []
         text = "\n".join(lines)
         title = f"{'역대급 특가' if mega else '특가'} {fmt(best.price)} · {w['name']}"
@@ -399,6 +428,7 @@ class Engine:
         pairs = [p for p in w.get("date_pairs", []) if p and p[0] and p[0] > t]
         if not pairs:
             return "확인할 날짜가 없어요 (모두 지났거나 비어 있음)"
+        nearby = self._nearby_dates(w, [(p[0], p[1] if len(p) > 1 else "") for p in pairs])
         for dep, ret in ((p[0], p[1] if len(p) > 1 else "") for p in pairs):
             key = self._key(w, f"{dep}|{ret}")
             offers, insights, errors = self._collect(w, dep, ret)
@@ -412,14 +442,24 @@ class Engine:
                 summaries.append(f"{dep}~{ret or '편도'}: 조건에 맞는 항공편 없음")
                 continue
             hist = self.db.history(w["id"], key, "best")
+            hist60 = self.db.history(w["id"], key, "best", days=60)
             allmin = self.db.all_time_min(w["id"], key, "best")
             ins = insights if not w.get("include_bag") else None  # Google's price level is bag-less
+            days_left = (dt.date.fromisoformat(dep) - today()).days
+            expected = detector.expected_by_days_left(hist60, dep, days_left)
             v = detector.evaluate(best.price, hist, allmin, w["deal_pct"], w["mega_pct"],
-                                  w.get("target_price") or 0, ins)
+                                  w.get("target_price") or 0, ins, expected=expected, days_left=days_left)
             detail = best.to_dict()
             detail["alts"] = self.alternatives(offers)
+            detail["value_pick"] = self._value_pick(offers)
+            daily = chart.daily_min(hist + [{"price": best.price, "ts": time.time()}])
+            detail["signal"] = detector.buy_signal(daily, best.price, days_left)
+            detail["nearby"] = nearby.get((dep, ret)) if nearby else None
+            detail["expected"] = expected
+            if v.tier == "mega":
+                self._confirm_mega(w, v, best, per, dep, ret)
             self.db.add_obs(w["id"], key, "best", best.price, best.depart_date, best.return_date, best.url, detail)
-            fired = self._fire(w, key, v, best, per) if v.tier else False
+            fired = self._fire(w, key, v, best, per, extras=detail) if v.tier else False
             tag = f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]" if v.tier else ""
             nd = f" (귀국 {best.return_date[5:]} {best.return_time[11:16]}, 다음날 새벽)" if best.extra.get('next_day_return') else ""
             summaries.append(f"{dep}~{ret or '편도'}: {fmt(best.price)} ({SOURCE_NAMES.get(best.source, best.source)}){nd}{tag}")
@@ -489,13 +529,16 @@ class Engine:
         if rt:
             detail = rt.to_dict()
             detail["alts"] = self.alternatives(offers)
+            detail["value_pick"] = self._value_pick(offers)
+            daily = chart.daily_min(self.db.history(w["id"], key, "best") + [{"price": rt.price, "ts": time.time()}])
+            detail["signal"] = detector.buy_signal(daily, rt.price, None)
             self.db.add_obs(w["id"], key, "best", rt.price, rt.depart_date, rt.return_date, rt.url, detail)
             summary += f" · 왕복 확인 {fmt(rt.price)} ({SOURCE_NAMES.get(rt.source, rt.source)})"
         elif offers == [] and not errors and (hot or w.get("sources", {}).get("naver")):
             summary += " · 조건에 맞는 왕복 없음"
 
         # Two one-way tickets for the same dates, with the same conditions (time windows, nonstop, bags).
-        oc = self._one_way_combo(w, d, r)
+        oc = self._one_way_combo(w, d, r, hot)
         if oc:
             self.db.add_obs(w["id"], key, "combo", oc["price"], d, oc["ret"], oc["out_url"], oc)
             summary += f" · 편도 2장 {fmt(oc['price'])}"
@@ -538,34 +581,166 @@ class Engine:
         # the baseline is on one-way calendar sums, not on the confirmed (bag-inclusive) round-trip price
         v.reasons = [f"편도 최저가 조합이 {x}" if "중앙값" in x else x for x in v.reasons]
         v.baseline = None
+        if v.tier == "mega" and best is rt:
+            self._confirm_mega(w, v, best, per, d, r)
         fired = self._fire(w, key, v, best, per, extra, combo)
         return summary + f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
 
-    def _one_way_combo(self, w, d, r) -> dict | None:
-        """Cheapest outbound + cheapest return as separate one-way tickets (Naver, free), with the
-        watch's conditions applied. None when Naver is off or nothing matches."""
-        if not w.get("sources", {}).get("naver"):
+    def _value_pick(self, offers) -> dict | None:
+        pk = value.pick(offers)
+        if not pk:
+            return None
+        o = pk["offer"]
+        return {"price": o.price, "extra_cost": pk["extra"], "why": pk["why"], "cheapest_cons": pk["cheapest_cons"],
+                "source": o.source, "agent": o.agent, "url": o.url, "legs": o.extra.get("legs") or [],
+                "bag": o.extra.get("bag"), "base": o.extra.get("base")}
+
+    def _confirm_mega(self, w, v, best, per, dep, ret):
+        """A once-in-a-while price must hold up: another site agrees within 10%, or a fresh search of the
+        same site still shows it (within 3%). Otherwise the alert is downgraded to a normal deal."""
+        others = [o for k, o in per.items() if k != best.source]
+        if any(o.price <= best.price * 1.10 for o in others):
+            v.reasons.append("다른 사이트에서도 비슷한 가격 확인")
+            return True
+        if best.source in ("skyscanner", "naver") or (best.source == "google" and self.google_spare()):
+            try:
+                again, _, _ = self._collect_once(dict(w, sources={best.source: True}), dep, ret)
+                self._enrich(again)
+                self._apply_bags(w, again)
+                low = self._best(again)
+                if low and low.price <= best.price * 1.03:
+                    v.reasons.append("재조회로 가격 확인")
+                    return True
+            except Exception as e:  # noqa: BLE001
+                self._log(w["id"], "warn", f"역대급 재확인 실패: {e}")
+        v.tier = "deal"
+        v.reasons.append("역대급 가격이 재확인되지 않아 특가로 알림")
+        return False
+
+    def _nearby_dates(self, w, pairs, n: int | None = None) -> dict:
+        """For fixed dates: one-way price calendars around the dates (±n days) to spot a cheaper
+        nearby combination. Uses Skyscanner's calendar in monitor mode, so it costs very little."""
+        n = int(w.get("nearby_days", 2) if n is None else n)
+        rt_pairs = [(d, r) for d, r in pairs if r]
+        if n <= 0 or not rt_pairs or not w.get("sources", {}).get("skyscanner"):
+            return {}
+        t = today()
+        deps = [dt.date.fromisoformat(d) for d, _ in rt_pairs]
+        rets = [dt.date.fromisoformat(r) for _, r in rt_pairs]
+        out_s, out_e = max(min(deps) - dt.timedelta(days=n), t + dt.timedelta(days=1)), max(deps) + dt.timedelta(days=n)
+        back_s, back_e = max(min(rets) - dt.timedelta(days=n), t + dt.timedelta(days=1)), max(rets) + dt.timedelta(days=n)
+        donor = calendar_donor(w, self.s.watches())
+        if donor and self.db.last_run(donor["id"]) and time.time() - self.db.last_run(donor["id"]) < 36 * 3600:
+            same = donor["origin"] == w["origin"]
+            out = self.db.calendar(donor["id"], "out" if same else "back")
+            back = self.db.calendar(donor["id"], "back" if same else "out")
+        else:
+            out, back = self._own_nearby_calendars(w, out_s, out_e, back_s, back_e)
+            if out is None:
+                return {}
+
+        result = {}
+        for d, r in rt_pairs:
+            if d not in out or r not in back:
+                continue
+            base = out[d]["price"] + back[r]["price"]
+            d0, r0 = dt.date.fromisoformat(d), dt.date.fromisoformat(r)
+            best = None
+            for i in range(-n, n + 1):
+                for j in range(-n, n + 1):
+                    if i == 0 and j == 0:
+                        continue
+                    dd, rr = (d0 + dt.timedelta(days=i)).isoformat(), (r0 + dt.timedelta(days=j)).isoformat()
+                    if dd <= t.isoformat() or rr <= dd or dd not in out or rr not in back:
+                        continue
+                    tot = out[dd]["price"] + back[rr]["price"]
+                    if best is None or tot < best[0]:
+                        best = (tot, dd, rr)
+            if best and base - best[0] >= max(15000, base * 0.06):
+                result[(d, r)] = {"dep": best[1], "ret": best[2], "save": base - best[0], "pct": (base - best[0]) / base * 100,
+                                  "url": links.skyscanner(w["origin"], w["destination"], best[1], best[2], w["adults"])}
+        return result
+
+    def _own_nearby_calendars(self, w, out_s, out_e, back_s, back_e):
+        """Skyscanner one-way calendars around the dates, refreshed at most once a day (monitor mode)."""
+        have = self.db.calendar(w["id"], "nout")
+        fresh = have and time.time() - max(r["ts"] or 0 for r in have.values()) < 20 * 3600
+        if not fresh:
+            try:
+                for direction, o, d, a, b in (("nout", w["origin"], w["destination"], out_s, out_e),
+                                              ("nback", w["destination"], w["origin"], back_s, back_e)):
+                    rows = self.src.calendar(w, o, d, a.isoformat(), b.isoformat(), f"fh-{w['id']}-{direction}", not have)
+                    for r in rows:
+                        self.db.upsert_calendar(w["id"], direction, r["date"], r["price"], r.get("url"))
+            except SourceError as e:
+                self._log(w["id"], "warn", f"주변 날짜 캘린더: {e}")
+                return None, None
+        return self.db.calendar(w["id"], "nout"), self.db.calendar(w["id"], "nback")
+
+    def effective_interval(self, w) -> float:
+        """Check more often when departure is close or prices are moving, less when quiet and far off."""
+        base = float(w.get("interval_hours") or 12)
+        if not w.get("adaptive", True):
+            return base
+        factor = 1.0
+        if w["mode"] == "fixed":
+            t = today().isoformat()
+            future = [p[0] for p in w.get("date_pairs", []) if p and p[0] > t]
+            if future:
+                dl = (dt.date.fromisoformat(min(future)) - today()).days
+                if dl <= 21:
+                    factor *= 0.5
+                elif dl > 60:
+                    factor *= 1.5
+        rows = [r["price"] for r in self.db.latest(w["id"], 60) if r["source"] in ("best", "combo")][:8]
+        if len(rows) >= 4:
+            mean = sum(rows) / len(rows)
+            cv = (sum((x - mean) ** 2 for x in rows) / len(rows)) ** 0.5 / mean if mean else 0
+            if cv > 0.05:
+                factor *= 0.7
+            elif cv < 0.01 and len(rows) >= 6:
+                factor *= 1.3
+        if factor < 1 and w.get("sources", {}).get("google") and not self.google_spare():
+            factor = 1.0                       # don't burn the free Google quota faster
+        return round(min(max(base * factor, max(3.0, base * 0.5)), base * 2), 1)
+
+    def _one_way_combo(self, w, d, r, hot: bool = False) -> dict | None:
+        """Cheapest outbound + cheapest return bought as separate one-way tickets, mixing sites
+        (Naver and Google every run, Skyscanner too when a deal is being confirmed), with the watch's
+        conditions applied (time windows, nonstop, bags)."""
+        srcs = w.get("sources", {})
+        use = [k for k in ("naver", "google") if srcs.get(k) and (k != "google" or self.google_spare())]
+        use += ["skyscanner"] if hot and srcs.get("skyscanner") else []
+        if not use:
             return None
         oh, rh = w.get("outbound_hours"), w.get("return_hours")
-        back_w = dict(w, origin=w["destination"], destination=w["origin"])
         wrap = bool(rh and int(rh[0]) > int(rh[1]))
-        jobs = [("out", w, d, oh), ("back", back_w, r, [int(rh[0]), 23] if wrap else rh)]
+        out_w = dict(w, return_hours=None)
+        back_w = dict(w, origin=w["destination"], destination=w["origin"], return_hours=None,
+                      outbound_hours=[int(rh[0]), 23] if wrap else rh)
+        jobs = [("out", out_w, d), ("back", back_w, r)]
         if wrap:
             nxt = (dt.date.fromisoformat(r) + dt.timedelta(days=1)).isoformat()
-            jobs.append(("back", back_w, nxt, [0, int(rh[1])]))
+            jobs.append(("back", dict(back_w, outbound_hours=[0, int(rh[1])]), nxt))
         found = {"out": [], "back": []}
-        for side, ww, day, hours in jobs:
-            try:
-                o = self.src.naver(ww, day, "")
-                self._track(w, "naver", True)
-            except SourceError as e:
-                self._track(w, "naver", False, str(e))
-                self._log(w["id"], "warn", f"편도 확인 네이버: {e}")
-                continue
-            o = [x for x in o if passes_time_filter(x, hours, None)]
-            if w["nonstop_only"]:
-                o = [x for x in o if not x.stops]
-            found[side] += o
+        for side, ww, day in jobs:
+            for src in use:
+                if src == "google" and side == "back" and day != r:
+                    continue                      # keep Google's free quota for the main dates
+                try:
+                    if src == "google":
+                        o, _ = self.src.google(ww, day, "")
+                    else:
+                        o = getattr(self.src, src)(ww, day, "")
+                    self._track(w, src, True)
+                except SourceError as e:
+                    self._track(w, src, False, str(e))
+                    self._log(w["id"], "warn", f"편도 확인 {SOURCE_NAMES[src]}: {e}")
+                    continue
+                o = [x for x in o if passes_time_filter(x, ww.get("outbound_hours"), None)]
+                if w["nonstop_only"]:
+                    o = [x for x in o if not x.stops]
+                found[side] += o
         if not found["out"] or not found["back"]:
             return None
         for side in found:
@@ -573,7 +748,8 @@ class Engine:
             self._apply_bags(w, found[side])
         o_, b_ = self._best(found["out"]), self._best(found["back"])
         return {"price": o_.price + b_.price, "ret": b_.depart_date, "out": o_.to_dict(), "back": b_.to_dict(),
-                "out_url": o_.url, "back_url": b_.url}
+                "out_url": o_.url, "back_url": b_.url,
+                "sources": [o_.source, b_.source]}
 
     # ------------------------------------------------------------------ public
     def check_watch(self, w: dict) -> str:
@@ -679,7 +855,10 @@ class Engine:
         fl = " / ".join(f"{l.get('flight') or l.get('airline', '')} {l.get('dep', '')[11:16]}" for l in legs if l)
         when = f"{day_txt(cur['depart'])} → {day_txt(cur['ret'])}" if cur["ret"] else day_txt(cur["depart"] or "")
         return (f"<b>{html.escape(w['name'])}</b>\n💰 <b>{fmt(cur['price'])}</b> {kind}{diff}\n📅 {when}"
-                + (f"\n✈️ {html.escape(fl)}" if fl else "") + f"\n📉{low_txt.replace(' · ', ' ')}{status}",
+                + (f"\n✈️ {html.escape(fl)}" if fl else "") + f"\n📉{low_txt.replace(' · ', ' ')}"
+                + (f"\n🧭 {d['signal']['label']} · {d['signal']['reason']}" if d.get("signal") else "")
+                + (f"\n📆 {day_txt(d['nearby']['dep'])} → {day_txt(d['nearby']['ret'])} 이면 약 {fmt(d['nearby']['save'])} 더 저렴"
+                   if d.get("nearby") else "") + status,
                 cur.get("url"))
 
     def daily_summary(self) -> str:

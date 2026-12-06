@@ -22,8 +22,12 @@ _FONT_CANDIDATES = [
 ]
 
 
-def _font(size):
-    for p in _FONT_CANDIDATES:
+_JA_FONTS = [r"C:\Windows\Fonts\YuGothM.ttc", r"C:\Windows\Fonts\meiryo.ttc",
+             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]
+
+
+def _font(size, ja=False):
+    for p in (_JA_FONTS if ja else []) + _FONT_CANDIDATES:
         if os.path.exists(p):
             try:
                 return ImageFont.truetype(p, size)
@@ -42,14 +46,19 @@ def daily_min(rows: list[dict]) -> list[tuple[dt.date, float]]:
 
 
 def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subtitle: str = "",
-           size=(960, 440), scale=2, compact=False, bg=BG) -> Image.Image:
+           size=(960, 440), scale=2, compact=False, bg=BG, tr=None) -> Image.Image:
+    """tr: optional translator for on-screen text (the app's Japanese mode). Telegram images stay Korean."""
+    ja = tr is not None
+    t = tr or (lambda x: x)
+    title, subtitle = t(title), t(subtitle)
+    series = {t(k): v for k, v in series.items()}
     W, H = size[0] * scale, size[1] * scale
     img = Image.new("RGB", (W, H), bg)
     d = ImageDraw.Draw(img)
-    f_title, f_small, f_tick = _font(20 * scale), _font(13 * scale), _font(12 * scale)
+    f_title, f_small, f_tick = _font(20 * scale, ja), _font(13 * scale, ja), _font(12 * scale, ja)
     pad_l, pad_r, pad_t, pad_b = 92 * scale, 28 * scale, 70 * scale, 46 * scale
     if compact:
-        f_small, f_tick = _font(11 * scale), _font(10 * scale)
+        f_small, f_tick = _font(11 * scale, ja), _font(10 * scale, ja)
         pad_l, pad_r, pad_t, pad_b = 46 * scale, 12 * scale, 26 * scale, 22 * scale
     d.text((24 * scale, 16 * scale), title, font=f_title, fill=TEXT)
     if subtitle:
@@ -57,7 +66,7 @@ def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subt
 
     pts = [(x, y) for s in series.values() for x, y in s]
     if not pts:
-        msg = "가격 기록이 쌓이면 여기에 추이가 보여요"
+        msg = t("가격 기록이 쌓이면 여기에 추이가 보여요")
         d.text(((W - d.textlength(msg, font=f_small)) / 2, H / 2 - 8 * scale), msg, font=f_small, fill=MUTED)
         return img
     xs = [p[0] for p in pts]
@@ -82,7 +91,7 @@ def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subt
         v = y0 + (y1 - y0) * i / (n_grid - 1)
         yy = Y(v)
         d.line([(pad_l, yy), (W - pad_r, yy)], fill=GRID, width=scale)
-        lab = f"{v / 10000:,.1f}만"
+        lab = f"{v / 10000:,.1f}만" if not ja else f"{v / 1000:,.0f}k"
         d.text((pad_l - 8 * scale - d.textlength(lab, font=f_tick), yy - 7 * scale), lab, font=f_tick, fill=MUTED)
     days = (x1 - x0).days
     step = max(1, days // (4 if compact else 6))
@@ -102,7 +111,7 @@ def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subt
             r = (3 if compact else 4) * scale
             d.ellipse([X(x) - r, Y(y) - r, X(x) + r, Y(y) + r], fill=c)
         lo = min(s, key=lambda p: p[1])  # mark the series low
-        lab = f"최저 {lo[1]:,.0f}"
+        lab = t("최저 ") + f"{lo[1]:,.0f}"
         lw = d.textlength(lab, font=f_tick)
         tx = X(lo[0]) + 6 * scale
         if tx + lw > W - 4 * scale:

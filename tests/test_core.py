@@ -416,8 +416,9 @@ def test_flex_quiet_run_checks_round_trip_with_naver_only(env):
     w = new_watch(mode="flex", flex_days_ahead=30, include_bag=True, return_hours=[17, 23],
                   sources={"google": True, "skyscanner": True, "naver": True})
     msg = eng.check_watch(w)
-    assert len(calls) == 3 and not any(c[0] in ("google", "sky") for c in fake.calls)  # no paid searches
+    assert len(calls) == 3 and not any(c[0] == "sky" for c in fake.calls)   # no paid (Apify) searches
     assert calls[1][1] == "" and calls[2][1] == ""          # + one-way out and one-way back (conditioned combo)
+    assert [c for c in fake.calls if c[0] == "google"] and all(c[2] == "" for c in fake.calls if c[0] == "google")
     assert "왕복 확인 230,000원 (네이버)" in msg and "편도 2장 460,000원" in msg and sent == []
     combo = [r for r in db.latest(w["id"], 10) if r["source"] == "combo"][0]
     assert combo["price"] == 460000
@@ -548,3 +549,101 @@ def test_flex_deal_prefers_cheaper_conditioned_combo(env):
     msg = sent[-1][2]
     assert "150,000원</b>  편도 2장" in msg and "가는 편</b> 70,000원" in msg and "오는 편</b> 80,000원" in msg
     assert "같은 날짜 왕복 최저가는 380,000원" in msg   # 300,000 + estimated bags
+
+
+def test_expected_price_and_signal():
+    now = time.time()
+    dep = (dt.date.today() + dt.timedelta(days=20)).isoformat()
+    # prices rising ~3,000/day as departure nears: 30 days ago 200k -> today ~290k
+    hist = [{"price": 200000 + i * 3000, "ts": now - (30 - i) * DAY} for i in range(30)]
+    exp = detector.expected_by_days_left(hist, dep, 20)
+    assert 270000 < exp < 300000
+    # 260k today is below what is normal at 20 days out -> deal even though it is above the 30-day median
+    v = detector.evaluate(255000, hist, 200000, 10, 40, expected=exp, days_left=20)
+    assert v.tier == "deal" and "출발 20일 전 예상가" in v.reasons[0]
+    daily = [(dt.date.today() - dt.timedelta(days=6 - i), 250000 + i * 4000) for i in range(7)]
+    assert detector.buy_signal(daily, 280000, 15)["label"] == "지금 사는 걸 추천"
+    daily2 = [(dt.date.today() - dt.timedelta(days=6 - i), 300000 - i * 4000) for i in range(7)]
+    assert detector.buy_signal(daily2, 276000, 60)["label"] == "지금이 최저 수준"
+    assert detector.buy_signal(daily2, 290000, 60)["label"] == "더 지켜봐도 돼요"
+
+
+def test_value_pick():
+    from farehunt import value
+    from farehunt.sources.base import make_leg
+    cheap = Offer("naver", 300000, "d", "r", extra={"legs": [
+        make_leg("피치항공", "MM 1", "ICN", "KIX", "d 10:00", "d 14:00", 240, 1),
+        make_leg("피치항공", "MM 2", "KIX", "ICN", "r 19:00", "r 21:00", 120, 0)]})
+    nice = Offer("google", 318000, "d", "r", extra={"legs": [
+        make_leg("대한항공", "KE 1", "ICN", "KIX", "d 10:00", "d 11:50", 110, 0, legroom_in=33),
+        make_leg("대한항공", "KE 2", "KIX", "ICN", "r 19:00", "r 20:50", 110, 0, legroom_in=33)]})
+    pk = value.pick([cheap, nice])
+    assert pk and pk["offer"] is nice and pk["extra"] == 18000 and "직항" in pk["why"]
+    pricey = Offer("google", 420000, "d", "r", extra={"legs": nice.extra["legs"]})
+    assert value.pick([cheap, pricey]) is None          # too much more expensive
+
+
+def test_seller_choice_and_self_transfer():
+    from farehunt.sources import skyscanner
+    agents = [{"name": "싼곳", "price": 300000, "rating": 2.9, "reviewCount": 20, "bookingUrl": "u1"},
+              {"name": "항공사", "price": 306000, "isAirline": True, "bookingUrl": "u2"},
+              {"name": "비싼곳", "price": 330000, "rating": 4.9, "reviewCount": 900, "bookingUrl": "u3"}]
+    assert skyscanner.pick_agent(agents)["name"] == "항공사"           # +2% for airline direct
+    items = [{"type": "itinerary", "price": 300000, "agents": agents, "isSelfTransfer": True, "legs": []}]
+    o = skyscanner.parse_flights(items, "d", "r")[0]
+    assert o.price == 306000 and o.agent == "항공사" and o.extra["self_transfer"]
+    from farehunt.engine import Engine
+    safe = Offer("google", 320000, "d", "r")
+    assert Engine._best([o, safe]) is safe
+
+
+def test_mega_confirmation(env):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ret]], include_bag=False, nearby_days=0)
+    seed_history(db, w["id"], f"{dep}|{ret}", 200000)
+    fake.g_price, fake.s_price = 205000, 120000
+    prices = iter([120000, 190000])                     # second (re-check) search no longer has it
+    fake.skyscanner = lambda w_, d, r: [Offer("skyscanner", next(prices, 190000), d, r, url="s")]
+    msg = eng.check_watch(w)
+    assert "[특가 알림]" in msg and "재확인되지 않아" in sent[-1][2] and opened == []
+
+
+def test_nearby_dates(env):
+    s, db, fake, eng, sent, opened = env
+    t = dt.date.today()
+    dep, ret = (t + dt.timedelta(days=30)).isoformat(), (t + dt.timedelta(days=34)).isoformat()
+    for i in range(20, 45):
+        d = (t + dt.timedelta(days=i)).isoformat()
+        fake.cal_out[d] = 100000
+        fake.cal_back[d] = 100000
+    fake.cal_out[(t + dt.timedelta(days=31)).isoformat()] = 60000
+    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], include_bag=False)
+    nb = eng._nearby_dates(w, [(dep, ret)])
+    assert nb[(dep, ret)]["dep"] == (t + dt.timedelta(days=31)).isoformat() and nb[(dep, ret)]["save"] == 40000
+
+
+def test_effective_interval(env):
+    s, db, fake, eng, sent, opened = env
+    t = dt.date.today()
+    w = new_watch(mode="fixed", date_pairs=[[(t + dt.timedelta(days=10)).isoformat(), (t + dt.timedelta(days=13)).isoformat()]],
+                  interval_hours=12)
+    assert eng.effective_interval(w) == 6.0                 # departure within 3 weeks -> twice as often
+    w2 = dict(w, date_pairs=[[(t + dt.timedelta(days=90)).isoformat(), (t + dt.timedelta(days=93)).isoformat()]])
+    assert eng.effective_interval(w2) == 18.0               # far off -> less often
+    assert eng.effective_interval(dict(w2, adaptive=False)) == 12.0
+
+
+def test_japanese_screen_text():
+    from farehunt import i18n
+    i18n.set_lang("ja")
+    try:
+        assert i18n.tr("감시 목록") == "監視リスト"
+        assert i18n.tr("2/7(일) ~ 2/11(목)") == "2/7(日) ~ 2/11(木)"
+        assert i18n.tr("281,000원") == "281,000ウォン"
+        assert i18n.tr("서울 (SEL) → 오사카 (OSA)") == "ソウル (SEL) → 大阪 (OSA)"
+        assert i18n.tr("12시간마다 (지금은 18시간)") == "12時間ごと (今は 18時間)"
+    finally:
+        i18n.set_lang("ko")
+    assert i18n.tr("감시 목록") == "감시 목록"
