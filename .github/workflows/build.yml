@@ -32,7 +32,7 @@ jobs:
           --icon assets/icon.ico
           --add-data "assets;assets"
           --collect-data customtkinter
-          --collect-data selenium
+          --collect-all selenium
           --hidden-import pystray._win32
           --hidden-import winotify
           --noconfirm
