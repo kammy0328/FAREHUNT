@@ -56,6 +56,8 @@ class Scheduler(threading.Thread):
         try:
             if wid == SALES_ID:
                 self.engine.check_sales()
+                for hit in self.engine.pop_sale_hits():     # related sale notice -> check that watch now
+                    self.run_now(hit)
             elif wid == SUMMARY_ID:
                 try:
                     self.engine.daily_summary()

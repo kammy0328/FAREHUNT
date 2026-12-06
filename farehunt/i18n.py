@@ -197,6 +197,18 @@ UI_JA = {
     "편도 최저가 조합이 ": "片道最安値の組み合わせが ", "예상가": "予想価格", "판매처": "販売元",
     " 이면 약 ": " なら約 ", "원 더 저렴": "ウォン安い", "(편도 최저가 기준)": "(片道最安値基準)",
     "(+": "(+", "직항, ": "直行, ",
+    "오류 운임 의심": "エラー運賃の疑い", "평소보다 비정상적으로 낮아요. 빨리 확인하세요": "普段より異常に安いです。早めに確認を",
+    "급락": "急落", "저렴": "安い", "추가 하락": "さらに値下がり", "요일 패턴": "曜日パターン", "대체 공항": "代替空港",
+    "출발 전까지 더 내려갈 확률 약 ": "出発までにさらに下がる確率 約 ", "비슷한 시점 기록 ": "同じ時期の記録 ",
+    "일반적인 항공권 패턴": "一般的な航空券の傾向", "가는 편은 ": "往路は ", "오는 편은 ": "復路は ",
+    "요일 출발이 평균보다 ": "曜日出発が平均より ", "요일이 ": "曜日が ", "요일": "曜日", "% 저렴": "% 安い",
+    "(이동비 약 ": "(移動費 約 ", "원 포함 · ": "ウォン込み · ", "원 저렴 · ": "ウォン安い · ",
+    "서울까지 버스 약 2시간": "ソウルまでバス約2時間", "오사카 시내까지 약 40분": "大阪市内まで約40分",
+    "도쿄역까지 버스 약 1시간 40분": "東京駅までバス約1時間40分", "후쿠오카 시내까지 버스 약 1시간 30분": "福岡市内までバス約1時間30分",
+    "고베": "神戸", "이바라키": "茨城", "평소보다 ": "普段より ", "% 낮은 비정상 가격 (오류 운임 의심)": "% 安い異常価格 (エラー運賃の疑い)",
+    "시간 만에 ": "時間で ", "% 급락": "% 急落",
+    "대체 공항도 비교 (예: 청주, 고베 · 네이버로 하루 한 번, 이동비 포함)": "代替空港も比較 (例: 清州、神戸 · NAVERで1日1回、移動費込み)",
+    "조건에 맞는 항공편 없음": "条件に合う便なし",
     # source errors
     "Apify 사용량 확인 실패": "Apify 使用量の確認に失敗", "Apify 사용량(크레딧)이 부족해요": "Apify の使用量(クレジット)が足りません",
     "Apify 연결 실패: ": "Apify 接続失敗: ", "Apify 응답을 읽을 수 없어요": "Apify の応答を読み取れません",
@@ -221,9 +233,10 @@ _UNIT = {"시": "時", "원": "ウォン", "일": "日", "분": "分", "박": "�
          "년": "年", "인치": "インチ", "건": "件", "시간": "時間", "달": "か月"}
 _WON = re.compile(r"(\d[\d,]*)(\s?)원")
 _NUM = re.compile(r"(\d)(\s?)(인치|시간|시|원|일|분|박|회|명|개|월|년|건)")
-_WEEK = re.compile(r"\(([월화수목금토일])\)")
+_WEEK = re.compile(r"\(([월화수목금토일])\)|([월화수목금토일])(?=요일)")
 
 _JA: dict[str, str] = {}
+_PH: dict[str, str] = {}
 _RX = None
 
 
@@ -233,7 +246,14 @@ def _build():
     _JA.update(PLACES_JA)
     _JA.update(AIRLINES_JA)
     _JA.update(UI_JA)
-    keys = sorted((k for k in _JA if len(k) > 1 or k in ("빈", "괌")), key=len, reverse=True)
+    # phrase replacement works on keys without surrounding spaces: a key like " 출발" must not grab the
+    # start of a longer phrase that begins one character later (regex alternation is leftmost-first)
+    _PH.clear()
+    for k, v in sorted(_JA.items(), key=lambda kv: len(kv[0])):
+        ks = k.strip()
+        if len(ks) > 1 or ks in ("빈", "괌"):
+            _PH[ks] = v.strip()
+    keys = sorted(_PH, key=len, reverse=True)
     _RX = re.compile("|".join(re.escape(k) for k in keys))
 
 
@@ -269,8 +289,9 @@ def tr(s):
             return txt
         return txt + (f" (¥{v * yen:,.0f})" if yen and v >= 1000 else "")
     s = _WON.sub(won, s)
-    out = _WEEK.sub(lambda m: f"({WEEK_JA[WEEK_KO.index(m.group(1))]})", s)
-    out = _RX.sub(lambda m: _JA[m.group(0)], out)
+    out = _WEEK.sub(lambda m: f"({WEEK_JA[WEEK_KO.index(m.group(1))]})" if m.group(1)
+                    else WEEK_JA[WEEK_KO.index(m.group(2))], s)
+    out = _RX.sub(lambda m: _PH[m.group(0)], out)
     out = _NUM.sub(lambda m: m.group(1) + m.group(2) + _UNIT[m.group(3)], out)
     return out
 

@@ -376,6 +376,9 @@ class WatchEditor(ctk.CTkToplevel):
         self.cb_near = ctk.CTkCheckBox(s, text="주변 날짜도 확인 (±2일)", variable=self.v_near, font=font(12),
                                        fg_color=ACCENT, hover_color=ACCENT_HI)
         self.cb_near.pack(anchor="w", pady=(8, 0))
+        self.v_alt = ctk.BooleanVar(value=w.get("alt_airports", True))
+        ctk.CTkCheckBox(s, text="대체 공항도 비교 (예: 청주, 고베 · 네이버로 하루 한 번, 이동비 포함)", variable=self.v_alt,
+                        font=font(12), fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(8, 0))
         self.l_cost = label(s, "", 11, MUTED, justify="left", wraplength=580)
         self.l_cost.pack(anchor="w", pady=(8, 0))
 
@@ -524,6 +527,7 @@ class WatchEditor(ctk.CTkToplevel):
         w["auto_open_on_mega"] = self.v_open.get()
         w["adaptive"] = self.v_adapt.get()
         w["nearby_days"] = 2 if self.v_near.get() else 0
+        w["alt_airports"] = self.v_alt.get()
         w["name"] = self.e_name.get().strip() or self._auto_name(w["origin"], w["destination"], w["mode"])
         w["note"] = self.e_note.get().strip()
         return w
@@ -1116,6 +1120,10 @@ class CardCanvas:
         """Buy/wait signal, seller warnings, a better-value pick and cheaper nearby dates."""
         ex = d.get("extra") or {}
         chips = []
+        if d.get("flag") == "error":
+            chips.append(("오류 운임 의심", "#ffffff", BAD, "평소보다 비정상적으로 낮아요. 빨리 확인하세요"))
+        elif d.get("flag") == "drop":
+            chips.append(("급락", BAD, BAD_BG, ""))
         sg = d.get("signal")
         if sg:
             col = {"good": (GOOD, GOOD_BG), "warn": (WARN, WARN_BG)}.get(sg.get("level"), (MUTED, CARD_HI))
@@ -1137,15 +1145,38 @@ class CardCanvas:
                 w_, h_ = self.chip(cx, y, t_, fg, bg_)
                 cx += w_ + px(6)
                 reason = reason or why
-            if reason and chips[0][3]:
-                self.text(cx + px(4), y + px(2), chips[0][3], 9, FAINT)
+            first_reason = next((c[3] for c in chips if c[3]), "")
+            if first_reason:
+                self.text(cx + px(4), y + px(2), first_reason, 9, FAINT)
             y += h_ + px(8)
+        dp = d.get("drop_prob")
+        if dp:
+            _, lw, lh = self.text(x, y, "추가 하락", 9, ACCENT, True)
+            self.text(x + lw, y, f"   {dp['text']}  ({dp['basis']})", 9, MUTED)
+            y += lh + px(6)
+        wk = d.get("weekday")
+        if wk:
+            _, lw, lh = self.text(x, y, "요일 패턴", 9, ACCENT, True)
+            _, _, th = self.text(x + lw, y, f"   {wk['text']}", 9, MUTED, width=maxw - lw)
+            lh = max(lh, th)
+            y += lh + px(6)
+        al = d.get("alt")
+        if al:
+            _, lw, lh = self.text(x, y, "대체 공항", 9, ACCENT, True)
+            _, _, th = self.text(x + lw, y, f"   {al['name']}({al['code']}) {al['side']}  {fmt(al['total'])}  "
+                                 f"(이동비 약 {al['ground']:,.0f}원 포함 · {al['save']:,.0f}원 저렴 · {al['note']})",
+                                 9, MUTED, width=maxw - lw - px(80))
+            lh = max(lh, th)
+            self.link(x + maxw, y, "예약하기 ›", lambda u=al.get("url"): webbrowser.open(u), ACCENT, ACCENT_HI, 9, True,
+                      anchor="ne")
+            y += lh + px(6)
         vp = d.get("value_pick")
         if vp:
             fl = " / ".join(l.get("flight") or l.get("airline", "") for l in vp.get("legs") or [])
             _, lw, lh = self.text(x, y, "가성비 추천", 9, ACCENT, True)
             txt = f"   {fl}  {fmt(vp['price'])}  (+{vp['extra_cost']:,.0f}원 · {', '.join(vp.get('why') or [])})"
-            _, tw, _ = self.text(x + lw, y, txt, 9, MUTED, width=maxw - lw - px(80))
+            _, tw, th = self.text(x + lw, y, txt, 9, MUTED, width=maxw - lw - px(80))
+            lh = max(lh, th)
             self.link(x + maxw, y, "예약하기 ›", lambda u=vp.get("url") or url_fallback: webbrowser.open(u),
                       ACCENT, ACCENT_HI, 9, True, anchor="ne")
             y += lh + px(6)

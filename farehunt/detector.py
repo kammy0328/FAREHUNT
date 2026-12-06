@@ -16,6 +16,7 @@ class Verdict:
     baseline: float | None = None
     drop_pct: float | None = None
     all_time_low: bool = False
+    flag: str | None = None          # "error" (error fare suspected) / "drop" (sudden fall)
 
 
 def daily_baseline(history: list[dict], min_days: int = 4) -> float | None:
@@ -139,3 +140,135 @@ def should_alert(last_alert: dict | None, tier: str, price: float,
     if last_price and price <= last_price * (1 - drop_needed):
         return True
     return now - last_alert["ts"] >= realert_hours * 3600 and price <= last_price
+
+
+# ---------------------------------------------------------------- anomalies
+ERROR_RATIO = 0.55        # below 55% of the usual price -> likely an error fare / glitch worth grabbing
+DROP_PCT = 18             # fell this much ...
+DROP_HOURS = 48           # ... within this window -> sudden drop
+
+
+def anomaly(price: float, history: list[dict], baseline: float | None, all_time_min: float | None,
+            now: float | None = None) -> dict | None:
+    """Error fare: far below the usual level (and below anything seen before).
+    Sudden drop: a big fall against the prices of the last two days."""
+    now = now or time.time()
+    ref = baseline
+    if ref is None and len(history) >= 3:
+        ref = statistics.median(h["price"] for h in history)
+    if ref and price <= ref * ERROR_RATIO and (all_time_min is None or price < all_time_min * 0.9):
+        pct = (1 - price / ref) * 100
+        return {"kind": "error", "pct": pct, "reason": f"평소보다 {pct:.0f}% 낮은 비정상 가격 (오류 운임 의심)"}
+    recent = [h["price"] for h in history if now - h["ts"] <= DROP_HOURS * 3600]
+    if len(recent) >= 1:
+        prev = statistics.median(recent)
+        pct = (1 - price / prev) * 100
+        if pct >= DROP_PCT:
+            return {"kind": "drop", "pct": pct, "reason": f"{DROP_HOURS}시간 만에 {pct:.0f}% 급락"}
+    return None
+
+
+def apply_anomaly(v: Verdict, an: dict | None):
+    if not an:
+        return v
+    v.flag = an["kind"]
+    v.reasons.insert(0, an["reason"])
+    want = "mega" if an["kind"] == "error" else "deal"
+    if TIER_RANK[want] > TIER_RANK[v.tier]:
+        v.tier = want
+    return v
+
+
+# ---------------------------------------------------------------- will it get cheaper?
+def _prior_drop_prob(days_left: int | None) -> float:
+    if days_left is None:
+        return 0.35
+    if days_left > 90:
+        return 0.5
+    if days_left > 60:
+        return 0.42
+    if days_left > 30:
+        return 0.33
+    if days_left > 14:
+        return 0.22
+    return 0.1
+
+
+def drop_probability(rows: list[dict], current: float, days_left: int | None, daily: list[tuple] | None = None,
+                     need: float = 0.03) -> dict:
+    """Chance the price falls at least 3% more before departure.
+    rows: past observations {'price','ts','depart'} of this watch. Where a past price at a similar
+    point before departure was later beaten, that counts as a fall. With few such cases a general
+    pattern (cheaper chances far from departure) is blended in, nudged by the current trend."""
+    import datetime as _dt
+    prior = _prior_drop_prob(days_left)
+    hits = n = 0
+    if days_left is not None and rows:
+        by_key: dict[str, list] = {}
+        for r in rows:
+            if r.get("depart"):
+                by_key.setdefault(r["depart"], []).append(r)
+        for dep, rs in by_key.items():
+            try:
+                d = _dt.date.fromisoformat(dep[:10])
+            except ValueError:
+                continue
+            rs.sort(key=lambda r: r["ts"])
+            for i, r in enumerate(rs):
+                dl = (d - _dt.date.fromtimestamp(r["ts"])).days
+                if abs(dl - days_left) > 10:
+                    continue
+                later = [x["price"] for x in rs[i + 1:] if (x["ts"] - r["ts"]) >= 86400]
+                if not later:
+                    continue
+                n += 1
+                hits += min(later) <= r["price"] * (1 - need)
+    w = min(n / 30, 0.8)
+    p = prior * (1 - w) + (hits / n if n else 0) * w
+    if daily and len(daily) >= 4:
+        recent = daily[-7:]
+        _, b = _fit(list(range(len(recent))), [x for _, x in recent])
+        slope = b / (sum(x for _, x in recent) / len(recent)) * 100
+        p += 0.08 if slope < -0.3 else (-0.08 if slope > 0.3 else 0)
+        if current <= min(x for _, x in daily[-30:]) * 1.01:
+            p -= 0.08
+    p = min(max(p, 0.03), 0.9)
+    basis = f"비슷한 시점 기록 {n}건" if n >= 10 else "일반적인 항공권 패턴"
+    return {"p": round(p * 100), "basis": basis,
+            "text": f"출발 전까지 더 내려갈 확률 약 {round(p * 100 / 5) * 5:.0f}%"}
+
+
+# ---------------------------------------------------------------- weekday pattern
+WEEKDAYS = "월화수목금토일"
+
+
+def weekday_pattern(cal: dict, min_per_day: int = 2) -> dict | None:
+    """cal: {date: {'price'}} one-way daily lows. Which departure weekday is cheapest/most expensive
+    relative to the average."""
+    import datetime as _dt
+    by: dict[int, list] = {}
+    for d, r in cal.items():
+        try:
+            wd = _dt.date.fromisoformat(d).weekday()
+        except ValueError:
+            continue
+        if r.get("price"):
+            by.setdefault(wd, []).append(r["price"])
+    by = {k: v for k, v in by.items() if len(v) >= min_per_day}
+    if len(by) < 5:
+        return None
+    avg = {k: statistics.median(v) for k, v in by.items()}
+    mean = statistics.mean(avg.values())
+    lo, hi = min(avg, key=avg.get), max(avg, key=avg.get)
+    return {"cheap": WEEKDAYS[lo], "cheap_pct": (1 - avg[lo] / mean) * 100, "cheap_won": mean - avg[lo],
+            "dear": WEEKDAYS[hi], "dear_pct": (avg[hi] / mean - 1) * 100,
+            "avg": {WEEKDAYS[k]: v for k, v in sorted(avg.items())}}
+
+
+def weekday_text(out_pat: dict | None, back_pat: dict | None) -> str | None:
+    parts = []
+    if out_pat and out_pat["cheap_pct"] >= 3:
+        parts.append(f"가는 편은 {out_pat['cheap']}요일 출발이 평균보다 {out_pat['cheap_pct']:.0f}% 저렴")
+    if back_pat and back_pat["cheap_pct"] >= 3:
+        parts.append(f"오는 편은 {back_pat['cheap']}요일이 {back_pat['cheap_pct']:.0f}% 저렴")
+    return " · ".join(parts) or None

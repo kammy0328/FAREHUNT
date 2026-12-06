@@ -91,6 +91,12 @@ class DB:
             (watch_id, key, source, before - days * DAY, before),
         )
 
+    def obs_with_depart(self, watch_id, source="best", days=180):
+        return self._all(
+            "SELECT price, ts, depart, key FROM observations WHERE watch_id=? AND source=? AND ts>=? ORDER BY ts",
+            (watch_id, source, time.time() - days * DAY),
+        )
+
     def all_time_min(self, watch_id, key, source="best", before=None):
         before = before or time.time()
         r = self._all(

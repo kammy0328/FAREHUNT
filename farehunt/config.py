@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.7.2"
+VERSION = "1.8.0"
 
 
 def app_dir() -> Path:
@@ -71,7 +71,8 @@ def new_watch(**kw) -> dict:
         "sources": {"google": True, "skyscanner": True, "naver": True},
         "interval_hours": 12,
         "adaptive": True,          # check more often near departure / when prices move
-        "nearby_days": 2,          # fixed dates: also look at ±2 days (one-way calendars)
+        "nearby_days": 2,
+        "alt_airports": True,      # also compare a nearby airport (e.g. Cheongju, Kobe) once a day via Naver          # fixed dates: also look at ±2 days (one-way calendars)
         "auto_open_on_mega": True,
         "note": "",
     }

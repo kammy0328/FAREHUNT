@@ -413,7 +413,7 @@ def test_flex_quiet_run_checks_round_trip_with_naver_only(env):
         fake.cal_back[d] = 90000 + (i % 3) * 3000
     calls = []
     fake.naver = lambda w, d, r: calls.append((d, r)) or [Offer("naver", 230000, d, r, airline="진에어", url="n")]
-    w = new_watch(mode="flex", flex_days_ahead=30, include_bag=True, return_hours=[17, 23],
+    w = new_watch(mode="flex", alt_airports=False, flex_days_ahead=30, include_bag=True, return_hours=[17, 23],
                   sources={"google": True, "skyscanner": True, "naver": True})
     msg = eng.check_watch(w)
     assert len(calls) == 3 and not any(c[0] == "sky" for c in fake.calls)   # no paid (Apify) searches
@@ -483,7 +483,7 @@ def test_next_day_search_uses_naver_when_on(env):
     nxt = (dt.date.today() + dt.timedelta(days=33)).isoformat()
     nav = []
     fake.naver = lambda w, d, r: nav.append(r) or []
-    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], return_hours=[17, 1],
+    w = new_watch(mode="fixed", alt_airports=False, date_pairs=[[dep, ret]], return_hours=[17, 1],
                   sources={"google": False, "skyscanner": True, "naver": True})
     eng.check_watch(w)
     assert nav == [ret, nxt] and [c for c in fake.calls if c[0] == "sky"] == [("sky", dep, ret)]
@@ -660,3 +660,48 @@ def test_yen_in_japanese_mode():
     finally:
         i18n.FX["rate"] = None
         i18n.set_lang("ko")
+
+
+def test_error_fare_and_sudden_drop():
+    now = time.time()
+    hist = [{"price": 300000 + (i % 3) * 5000, "ts": now - (20 - i) * DAY} for i in range(20)]
+    an = detector.anomaly(140000, hist, detector.daily_baseline(hist), 290000, now)
+    assert an["kind"] == "error"
+    v = detector.apply_anomaly(detector.Verdict(tier=None), an)
+    assert v.tier == "mega" and v.flag == "error"
+    recent = hist + [{"price": 300000, "ts": now - 3 * 3600}]
+    an2 = detector.anomaly(240000, recent, 360000, 200000, now)   # -20% vs last two days
+    assert an2["kind"] == "drop"
+    assert detector.anomaly(295000, recent, 300000, 280000, now) is None
+
+
+def test_drop_probability_and_weekday():
+    p_far = detector.drop_probability([], 300000, 80)["p"]
+    p_near = detector.drop_probability([], 300000, 7)["p"]
+    assert p_far > p_near
+    cal = {}
+    t = dt.date(2027, 1, 4)                                   # a Monday
+    for i in range(42):
+        d = t + dt.timedelta(days=i)
+        cal[d.isoformat()] = {"price": 80000 if d.weekday() == 1 else 100000}
+    pat = detector.weekday_pattern(cal)
+    assert pat["cheap"] == "화" and pat["cheap_pct"] > 10
+    assert "화요일" in detector.weekday_text(pat, None)
+
+
+def test_alt_airports_and_sale_link(env):
+    s, db, fake, eng, sent, opened = env
+    from farehunt import alt_airports
+    assert [c[1] for c in alt_airports.combos("SEL", "OSA")][0] == "UKB"
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(origin="SEL", destination="OSA", mode="fixed", date_pairs=[[dep, ret]], include_bag=False,
+                  sources={"naver": True})
+    fake.naver = lambda w_, d, r: [Offer("naver", 150000 if "UKB" in (w_["origin"], w_["destination"]) else 260000,
+                                         d, r, url="n")]
+    alt = eng._alt_airport(w, dep, ret, 260000)
+    assert alt and alt["code"] in ("UKB", "CJJ") and alt["save"] > 0
+    s.set("watches", [dict(w, enabled=True, name="서울 오사카")])
+    hits = eng.watches_for_sale(["제주항공 오사카 노선 특가 오픈!"])
+    assert hits and hits[0]["name"] == "서울 오사카"
+    assert not eng.watches_for_sale(["다낭 특가"])

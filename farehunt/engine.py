@@ -9,7 +9,7 @@ import time
 import traceback
 from typing import Callable
 
-from . import airlines, baggage, chart, detector, links, notify, value
+from . import airlines, alt_airports, places, baggage, chart, detector, links, notify, value
 from .config import calendar_donor, NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
@@ -139,6 +139,9 @@ class Engine:
         self.icon_path = icon_path
         self.fail_counts: dict[tuple[str, str], int] = {}
         self._serp_cache: tuple[float, int | None] = (0.0, None)
+        self.hot_until: dict[str, float] = {}     # watch id -> check more often until (sudden drop / sale notice)
+        self.sale_hits: set[str] = set()           # watches to check right away after a related sale notice
+        self._alt_cache: dict[tuple, tuple[float, dict | None]] = {}
 
     GOOGLE_RESERVE = 80   # extra Google searches (one-way combos, re-checks, faster checks) only above this
 
@@ -316,6 +319,10 @@ class Engine:
         self._complete_legs(w, best)
         mega = verdict.tier == "mega"
         head = "🔥 <b>역대급 특가</b>" if mega else "💸 <b>특가</b>"
+        if verdict.flag == "error":
+            head = "🚨 <b>오류 운임 의심</b> · 빨리 확인하세요" if mega else "🚨 <b>비정상 저가</b> (재확인 안 됨)"
+        elif verdict.flag == "drop":
+            head += " · 📉 <b>급락</b>"
         rule = "━━━━━━━━━━━━━━━"
         kind = "편도 2장" if combo else ("왕복" if best.return_date else "편도")
         if best.return_date:
@@ -365,6 +372,14 @@ class Engine:
         if ex.get("signal"):
             sg = ex["signal"]
             lines.append(f"🧭 {sg['label']} · {sg['reason']}")
+        if ex.get("drop_prob"):
+            lines.append(f"🎲 {ex['drop_prob']['text']} ({ex['drop_prob']['basis']})")
+        if ex.get("alt"):
+            al = ex["alt"]
+            lines.append(f"🛫 대체 공항 {al['name']}({al['code']}) {al['side']}이면 {fmt(al['total'])} "
+                         f"(이동비 약 {fmt(al['ground'])} 포함) · {fmt(al['save'])} 저렴")
+        if ex.get("weekday"):
+            lines.append(f"📊 {ex['weekday']['text']}")
         if ex.get("nearby"):
             nb = ex["nearby"]
             lines.append(f"📆 주변 날짜 {day_txt(nb['dep'])} → {day_txt(nb['ret'])} 이면 약 {fmt(nb['save'])} 더 저렴 (편도 최저가 기준)")
@@ -449,6 +464,10 @@ class Engine:
             expected = detector.expected_by_days_left(hist60, dep, days_left)
             v = detector.evaluate(best.price, hist, allmin, w["deal_pct"], w["mega_pct"],
                                   w.get("target_price") or 0, ins, expected=expected, days_left=days_left)
+            an = detector.anomaly(best.price, hist, detector.daily_baseline(hist), allmin)
+            detector.apply_anomaly(v, an)
+            if an:
+                self.hot_until[w["id"]] = time.time() + 12 * 3600
             detail = best.to_dict()
             detail["alts"] = self.alternatives(offers)
             detail["value_pick"] = self._value_pick(offers)
@@ -456,8 +475,14 @@ class Engine:
             detail["signal"] = detector.buy_signal(daily, best.price, days_left)
             detail["nearby"] = nearby.get((dep, ret)) if nearby else None
             detail["expected"] = expected
+            detail["flag"] = v.flag
+            detail["drop_prob"] = detector.drop_probability(self.db.obs_with_depart(w["id"]), best.price, days_left, daily)
+            detail["weekday"] = self._weekday(w)
+            if ret:
+                detail["alt"] = self._alt_airport(w, dep, ret, best.price)
             if v.tier == "mega":
                 self._confirm_mega(w, v, best, per, dep, ret)
+                detail["flag"] = v.flag
             self.db.add_obs(w["id"], key, "best", best.price, best.depart_date, best.return_date, best.url, detail)
             fired = self._fire(w, key, v, best, per, extras=detail) if v.tier else False
             tag = f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]" if v.tier else ""
@@ -506,6 +531,11 @@ class Engine:
         allmin = self.db.all_time_min(w["id"], key, "calendar")
         v = detector.evaluate(total, hist, allmin, w["deal_pct"], w["mega_pct"],
                               0, None, window_baseline=window_med)
+        # one date far below the rest of the window (or a sudden fall) -> check it properly right away
+        an = detector.anomaly(total, hist, window_med, allmin)
+        detector.apply_anomaly(v, an)
+        if an:
+            self.hot_until[w["id"]] = time.time() + 12 * 3600
         rt_url = links.skyscanner(w["origin"], w["destination"], d, r, w["adults"])
         self.db.add_obs(w["id"], key, "calendar", total, d, r, rt_url,
                         {"out": out[d]["price"], "back": back[r]["price"],
@@ -530,8 +560,20 @@ class Engine:
             detail = rt.to_dict()
             detail["alts"] = self.alternatives(offers)
             detail["value_pick"] = self._value_pick(offers)
-            daily = chart.daily_min(self.db.history(w["id"], key, "best") + [{"price": rt.price, "ts": time.time()}])
+            rt_hist = self.db.history(w["id"], key, "best")
+            daily = chart.daily_min(rt_hist + [{"price": rt.price, "ts": time.time()}])
+            dl = (dt.date.fromisoformat(rt.depart_date) - today()).days if rt.depart_date else None
             detail["signal"] = detector.buy_signal(daily, rt.price, None)
+            detail["drop_prob"] = detector.drop_probability(self.db.obs_with_depart(w["id"]), rt.price, dl, daily)
+            detail["weekday"] = self._weekday(w)
+            rt_an = detector.anomaly(rt.price, rt_hist, detector.daily_baseline(rt_hist),
+                                     self.db.all_time_min(w["id"], key, "best"))
+            if rt_an and (not v.flag or rt_an["kind"] == "error"):
+                detector.apply_anomaly(v, rt_an)
+                hot = True
+            detail["flag"] = v.flag
+            if rt.return_date:
+                detail["alt"] = self._alt_airport(w, rt.depart_date, rt.return_date, rt.price)
             self.db.add_obs(w["id"], key, "best", rt.price, rt.depart_date, rt.return_date, rt.url, detail)
             summary += f" · 왕복 확인 {fmt(rt.price)} ({SOURCE_NAMES.get(rt.source, rt.source)})"
         elif offers == [] and not errors and (hot or w.get("sources", {}).get("naver")):
@@ -585,6 +627,51 @@ class Engine:
             self._confirm_mega(w, v, best, per, d, r)
         fired = self._fire(w, key, v, best, per, extra, combo)
         return summary + f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
+
+    def _weekday(self, w) -> dict | None:
+        """Cheapest departure weekday from this watch's (or a same-route always-on watch's) calendars."""
+        src = w if w["mode"] == "flex" else calendar_donor(w, self.s.watches())
+        if not src:
+            return None
+        same = src["origin"] == w["origin"]
+        out = self.db.calendar(src["id"], "out" if same else "back")
+        back = self.db.calendar(src["id"], "back" if same else "out")
+        po, pb = detector.weekday_pattern(out), detector.weekday_pattern(back)
+        txt = detector.weekday_text(po, pb)
+        return {"text": txt, "out": po, "back": pb} if txt else None
+
+    def _alt_airport(self, w, dep, ret, ref_price) -> dict | None:
+        """Same dates from a nearby alternative airport (Naver, free), ground transfer cost included.
+        Checked at most once a day per date pair."""
+        if not w.get("alt_airports", True) or not w.get("sources", {}).get("naver"):
+            return None
+        best = None
+        for o2, d2, alt in alt_airports.combos(w["origin"], w["destination"]):
+            ck = (w["id"], dep, ret, o2, d2)
+            ts, cached = self._alt_cache.get(ck, (0, None))
+            if time.time() - ts < 24 * 3600:
+                res = cached
+            else:
+                res = None
+                try:
+                    offers, _, errors = self._collect(dict(w, origin=o2, destination=d2, sources={"naver": True}), dep, ret)
+                    o = self._best(offers)
+                    if o:
+                        ground = alt["ground"] * int(w["adults"]) * 2
+                        res = {"code": alt["code"], "name": alt["name"], "side": "출발" if o2 != w["origin"] else "도착",
+                               "price": o.price, "ground": ground, "total": o.price + ground, "note": alt["note"],
+                               "url": o.url, "airline": o.airline, "legs": o.extra.get("legs") or []}
+                    else:
+                        self._log(w["id"], "ok", f"대체 공항 {alt['name']}({alt['code']}) {dep}~{ret}: 조건에 맞는 항공편 없음")
+                except Exception as e:  # noqa: BLE001
+                    self._log(w["id"], "warn", f"대체 공항 {alt['name']}: {e}")
+                self._alt_cache[ck] = (time.time(), res)
+            if res and (best is None or res["total"] < best["total"]):
+                best = res
+        if best:
+            best = dict(best, save=ref_price - best["total"])
+            return best if best["save"] >= 5000 else None
+        return None
 
     def _value_pick(self, offers) -> dict | None:
         pk = value.pick(offers)
@@ -700,6 +787,8 @@ class Engine:
                 factor *= 0.7
             elif cv < 0.01 and len(rows) >= 6:
                 factor *= 1.3
+        if self.hot_until.get(w["id"], 0) > time.time():
+            factor *= 0.5                      # just dropped / related sale notice: look again sooner
         if factor < 1 and w.get("sources", {}).get("google") and not self.google_spare():
             factor = 1.0                       # don't burn the free Google quota faster
         return round(min(max(base * factor, max(3.0, base * 0.5)), base * 2), 1)
@@ -794,6 +883,12 @@ class Engine:
             found += len(new)
             body = "\n".join(f"• {html.escape(l)}" for l in new[:6])
             text = f"📣 새 특가 공지\n<b>{html.escape(page['name'])}</b>\n{body}"
+            hits = self.watches_for_sale(new)
+            if hits:
+                self.sale_hits.update(w_["id"] for w_ in hits)
+                for w_ in hits:
+                    self.hot_until[w_["id"]] = time.time() + 24 * 3600
+                text += "\n\n🔎 관련 감시 바로 확인: " + ", ".join(html.escape(w_["name"]) for w_ in hits)
             title = f"새 특가 공지 · {page['name']}"
             self.db.add_alert("__sales__", url, "sale", None, title, text, url)
             self.on_event("alert", {"watch_id": "__sales__", "tier": "sale", "title": title, "url": url})
@@ -806,6 +901,30 @@ class Engine:
         msg = f"특가 페이지 확인 완료, 새 공지 {found}건"
         self._log("__sales__", "ok", msg)
         return msg
+
+    def watches_for_sale(self, lines: list[str]) -> list[dict]:
+        """Enabled watches whose route (city, airport code, English name, or a foreign country) appears
+        in new sale-notice lines."""
+        text = " ".join(lines).lower()
+        out = []
+        for w in self.s.watches():
+            if not w.get("enabled"):
+                continue
+            terms = set()
+            for code in (w["origin"], w["destination"]):
+                p = places.BY_CODE.get((code or "").upper())
+                terms.add(code.lower())
+                if p:
+                    terms |= {p.name.split()[0].lower(), p.en.lower()}
+                    if p.country != "한국":
+                        terms.add(p.country.lower())
+            if any(t and len(t) >= 2 and t in text for t in terms):
+                out.append(w)
+        return out
+
+    def pop_sale_hits(self) -> list[str]:
+        ids, self.sale_hits = list(self.sale_hits), set()
+        return ids
 
     # ------------------------------------------------------------------ daily summary
     def _watch_line(self, w) -> tuple[str, str | None]:
