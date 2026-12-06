@@ -12,12 +12,12 @@ from .base import Offer, SourceError
 API = "https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
 
 
-def run_actor(token, actor, payload, timeout=300):
+def run_actor(token, actor, payload, timeout=300, memory_mb=1024):
     if not token:
         raise SourceError("Apify 토큰이 설정되지 않았어요")
     url = API.format(actor=actor.replace("/", "~"))
     try:
-        r = requests.post(url, params={"token": token, "timeout": timeout - 20},
+        r = requests.post(url, params={"token": token, "timeout": timeout - 20, "memory": memory_mb},
                           json=payload, timeout=timeout)
     except requests.RequestException as e:
         raise SourceError(f"Apify 연결 실패: {e}") from e

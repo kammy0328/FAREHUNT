@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 
 def app_dir() -> Path:
@@ -99,7 +99,7 @@ def default_watches() -> list[dict]:
 
 DEFAULT_SALE_PAGES = [
     {"name": "투어비스 LCC 특가 달력", "url": "https://tourvis.com/promotions/air/air-weekday-special-sale", "enabled": True},
-    {"name": "피치항공 (한국어)", "url": "https://www.flypeach.com/kr", "enabled": True},
+    {"name": "피치항공 (한국어, 화면 구조상 문구를 못 읽을 수 있음)", "url": "https://www.flypeach.com/kr", "enabled": False},
 ]
 
 DEFAULT_SETTINGS = {

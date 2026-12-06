@@ -217,6 +217,6 @@ def test_sales(env):
     assert sent == []
     fake.sale = ["기존 공지 특가", "피치 48시간 SALE 오픈 특가"]
     msg = eng.check_sales()
-    assert "2건" in msg and len(sent) == 2               # one new line on each of the 2 default pages
+    assert "1건" in msg and len(sent) == 1               # one new line on the enabled default page
     eng.check_sales()
-    assert len(sent) == 2                                # nothing new -> silent
+    assert len(sent) == 1                                # nothing new -> silent
