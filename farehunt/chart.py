@@ -133,10 +133,14 @@ def watch_series(db, w: dict, days: int = 30) -> dict[str, list]:
     out = {}
     suffix = "|bag" if w.get("include_bag") else ""
     if w["mode"] == "flex":
-        for src, label in (("best", "왕복 확인가"), ("calendar", "편도 2장 합계")):
+        for src, label in (("best", "왕복"), ("combo", "편도 2장")):
             rows = db.history(w["id"], "flex" + suffix, src, days=days)
             if rows:
                 out[label] = daily_min(rows)
+        if "편도 2장" not in out:   # no conditioned one-way data yet (Naver off): calendar sums instead
+            rows = db.history(w["id"], "flex" + suffix, "calendar", days=days)
+            if rows:
+                out["편도 캘린더"] = daily_min(rows)
         return out
     keys = []
     for p in w.get("date_pairs", []):
@@ -152,5 +156,5 @@ def watch_series(db, w: dict, days: int = 30) -> dict[str, list]:
 
 def subtitle(w: dict) -> str:
     if w["mode"] == "flex":
-        return "최근 30일 하루 최저가 · 왕복 확인가(조건 적용) / 편도 2장 합계(조건 전)"
+        return "최근 30일 하루 최저가 · 왕복 / 편도 2장 (시간대·수하물 조건 적용)"
     return "최근 30일 하루 최저가" + (" · 위탁수하물 포함" if w.get("include_bag") else "")

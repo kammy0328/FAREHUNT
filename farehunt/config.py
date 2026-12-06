@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 
 def app_dir() -> Path:
@@ -119,6 +119,7 @@ DEFAULT_SETTINGS = {
     "watches": None,  # filled with default_watches() on first run
     "start_minimized": False,
     "realert_hours": 12,
+    "ui_scale": 1.0,
     "summary_enabled": True,
     "summary_hour": 9,
     "bag_fees": None,  # filled with baggage.DEFAULT_BAG_FEES on first run

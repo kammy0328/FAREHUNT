@@ -22,9 +22,16 @@ class Scheduler(threading.Thread):
         self._stop = threading.Event()
         self._manual: queue.Queue[str] = queue.Queue()
         self.running_id: str | None = None
+        self.pending: list[str] = []   # queued manual checks, for the UI
 
     def run_now(self, watch_id: str):
-        self._manual.put(watch_id)
+        if watch_id not in self.pending and watch_id != self.running_id:
+            self.pending.append(watch_id)
+            self._manual.put(watch_id)
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.pending) or self.running_id is not None
 
     def stop(self):
         self._stop.set()
@@ -44,6 +51,8 @@ class Scheduler(threading.Thread):
 
     def _run(self, wid: str):
         self.running_id = wid
+        if wid in self.pending:
+            self.pending.remove(wid)
         try:
             if wid == SALES_ID:
                 self.engine.check_sales()

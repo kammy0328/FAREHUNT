@@ -316,10 +316,17 @@ class Engine:
             dates,
         ]
         legs = best.extra.get("legs") or []
-        if combo:
+        if combo and combo.get("conditioned") and legs:
+            lines.append("")
+            lines += leg_lines(f"✈️ <b>가는 편</b> {fmt(combo['out'])}", legs[0])
+            if len(legs) > 1:
+                lines.append("")
+                lines += leg_lines(f"🛬 <b>오는 편</b> {fmt(combo['back'])}", legs[1])
+            lines.append("     편도 2장을 따로 예약하는 조합이에요 (시간·수하물 조건 적용)")
+        elif combo:
             lines += ["", f"✈️ <b>가는 편</b>  {fmt(combo['out'])}  ({day_txt(combo['dep'])})",
                       f"🛬 <b>오는 편</b>  {fmt(combo['back'])}  ({day_txt(combo['ret'])})",
-                      "     편도 최저가 2장 합계, 시간·수하물 조건 전 가격"]
+                      "     편도 최저가 2장 합계 (시간·수하물 조건 확인 전)"]
         elif legs:
             lines.append("")
             lines += leg_lines("✈️ <b>가는 편</b>", legs[0])
@@ -488,14 +495,34 @@ class Engine:
             summary += f" · 왕복 확인 {fmt(rt.price)} ({SOURCE_NAMES.get(rt.source, rt.source)})"
         elif offers == [] and not errors and (hot or w.get("sources", {}).get("naver")):
             summary += " · 조건에 맞는 왕복 없음"
+
+        # Two one-way tickets for the same dates, with the same conditions (time windows, nonstop, bags).
+        oc = self._one_way_combo(w, d, r)
+        if oc:
+            self.db.add_obs(w["id"], key, "combo", oc["price"], d, oc["ret"], oc["out_url"], oc)
+            summary += f" · 편도 2장 {fmt(oc['price'])}"
         if not hot:
             return summary
 
         extra = []
         combo = None
-        if rt:
+        if oc and (not rt or oc["price"] < rt.price):
+            o_, b_ = oc["out"], oc["back"]
+            best = Offer(source="naver", price=oc["price"], depart_date=d, return_date=oc["ret"], url=oc["out_url"],
+                         agent="편도 2장 조합", airline=" / ".join(dict.fromkeys([o_["airline"], b_["airline"]])),
+                         extra={"legs": (o_["extra"].get("legs") or [])[:1] + (b_["extra"].get("legs") or [])[:1]})
+            if w.get("include_bag"):
+                best.extra.update(base=o_["extra"].get("base", o_["price"]) + b_["extra"].get("base", b_["price"]),
+                                  bag=o_["extra"].get("bag", 0) + b_["extra"].get("bag", 0),
+                                  bag_known=o_["extra"].get("bag_known", True) and b_["extra"].get("bag_known", True))
+            combo = {"conditioned": True, "dep": d, "ret": oc["ret"], "out": o_["price"], "back": b_["price"],
+                     "out_url": oc["out_url"], "back_url": oc["back_url"]}
+            if rt:
+                extra.append(f"🔁 같은 날짜 왕복 최저가는 {fmt(rt.price)}")
+        elif rt:
             best = rt
-            extra.append(f"🗓 편도 2장 최저 조합은 {fmt(total)} (가는 편 {fmt(out[d]['price'])} + 오는 편 {fmt(back[r]['price'])}, 조건 전)")
+            if oc:
+                extra.append(f"🗓 같은 조건 편도 2장은 {fmt(oc['price'])}")
         else:
             combo = {"dep": d, "ret": r, "out": out[d]["price"], "back": back[r]["price"],
                      "out_url": out[d].get("url"), "back_url": back[r].get("url")}
@@ -515,6 +542,40 @@ class Engine:
         v.baseline = None
         fired = self._fire(w, key, v, best, per, extra, combo)
         return summary + f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
+
+    def _one_way_combo(self, w, d, r) -> dict | None:
+        """Cheapest outbound + cheapest return as separate one-way tickets (Naver, free), with the
+        watch's conditions applied. None when Naver is off or nothing matches."""
+        if not w.get("sources", {}).get("naver"):
+            return None
+        oh, rh = w.get("outbound_hours"), w.get("return_hours")
+        back_w = dict(w, origin=w["destination"], destination=w["origin"])
+        wrap = bool(rh and int(rh[0]) > int(rh[1]))
+        jobs = [("out", w, d, oh), ("back", back_w, r, [int(rh[0]), 23] if wrap else rh)]
+        if wrap:
+            nxt = (dt.date.fromisoformat(r) + dt.timedelta(days=1)).isoformat()
+            jobs.append(("back", back_w, nxt, [0, int(rh[1])]))
+        found = {"out": [], "back": []}
+        for side, ww, day, hours in jobs:
+            try:
+                o = self.src.naver(ww, day, "")
+                self._track(w, "naver", True)
+            except SourceError as e:
+                self._track(w, "naver", False, str(e))
+                self._log(w["id"], "warn", f"편도 확인 네이버: {e}")
+                continue
+            o = [x for x in o if passes_time_filter(x, hours, None)]
+            if w["nonstop_only"]:
+                o = [x for x in o if not x.stops]
+            found[side] += o
+        if not found["out"] or not found["back"]:
+            return None
+        for side in found:
+            self._enrich(found[side])
+            self._apply_bags(w, found[side])
+        o_, b_ = self._best(found["out"]), self._best(found["back"])
+        return {"price": o_.price + b_.price, "ret": b_.depart_date, "out": o_.to_dict(), "back": b_.to_dict(),
+                "out_url": o_.url, "back_url": b_.url}
 
     # ------------------------------------------------------------------ public
     def check_watch(self, w: dict) -> str:
@@ -579,6 +640,11 @@ class Engine:
         src = "best"
         rows = [r for r in self.db.latest(w["id"], 400) if r["source"] == src
                 and r["key"].endswith("|bag") == bool(w.get("include_bag"))]
+        if w["mode"] == "flex":
+            combos = [r for r in self.db.latest(w["id"], 400) if r["source"] == "combo"
+                      and r["key"].endswith("|bag") == bool(w.get("include_bag"))]
+            if combos and (not rows or combos[0]["price"] < rows[0]["price"]):
+                src, rows = "combo", combos
         if w["mode"] == "flex" and not rows:  # no round-trip check yet -> show the one-way candidate
             src = "calendar"
             rows = [r for r in self.db.latest(w["id"], 400) if r["source"] == src
@@ -602,13 +668,16 @@ class Engine:
             diff = " (어제와 같음)" if abs(dlt) < 1 else f" ({'▲' if dlt > 0 else '▼'}{abs(dlt):,.0f})"
         dates = f"{cur['depart']}~{cur['ret']}" if cur["ret"] else (cur["depart"] or "")
         low_txt = " · 30일 최저 갱신!" if cur["price"] <= low else f" · 30일 최저 {fmt(low)}"
-        kind = "편도 2장 합계 (조건 전)" if src == "calendar" else "왕복"
+        kind = {"calendar": "편도 2장 합계 (조건 확인 전)", "combo": "편도 2장 (따로 예약)"}.get(src, "왕복")
         d = {}
         try:
             d = json.loads(cur.get("detail") or "{}")
         except ValueError:
             pass
         legs = (d.get("extra") or {}).get("legs") or []
+        if src == "combo":
+            legs = ((d.get("out") or {}).get("extra", {}).get("legs") or [])[:1] + \
+                   ((d.get("back") or {}).get("extra", {}).get("legs") or [])[:1]
         fl = " / ".join(f"{l.get('flight') or l.get('airline', '')} {l.get('dep', '')[11:16]}" for l in legs if l)
         when = f"{day_txt(cur['depart'])} → {day_txt(cur['ret'])}" if cur["ret"] else day_txt(cur["depart"] or "")
         return (f"<b>{html.escape(w['name'])}</b>\n💰 <b>{fmt(cur['price'])}</b> {kind}{diff}\n📅 {when}"

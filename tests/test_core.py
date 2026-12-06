@@ -416,8 +416,11 @@ def test_flex_quiet_run_checks_round_trip_with_naver_only(env):
     w = new_watch(mode="flex", flex_days_ahead=30, include_bag=True, return_hours=[17, 23],
                   sources={"google": True, "skyscanner": True, "naver": True})
     msg = eng.check_watch(w)
-    assert len(calls) == 1 and not any(c[0] in ("google", "sky") for c in fake.calls)  # no paid searches
-    assert "왕복 확인 230,000원 (네이버)" in msg and sent == []
+    assert len(calls) == 3 and not any(c[0] in ("google", "sky") for c in fake.calls)  # no paid searches
+    assert calls[1][1] == "" and calls[2][1] == ""          # + one-way out and one-way back (conditioned combo)
+    assert "왕복 확인 230,000원 (네이버)" in msg and "편도 2장 460,000원" in msg and sent == []
+    combo = [r for r in db.latest(w["id"], 10) if r["source"] == "combo"][0]
+    assert combo["price"] == 460000
     cal = [r for r in db.latest(w["id"], 10) if r["source"] == "calendar"][0]
     assert "rtn=1" in cal["url"]
 
@@ -515,3 +518,33 @@ def test_anim_helpers():
     assert anim.mix("#000000", "#ffffff", 0) == "#000000" and anim.mix("#000000", "#ffffff", 1) == "#ffffff"
     assert anim.mix("#ff0000", "#0000ff", 0.5) == "#800080"
     assert anim.ease_out(0) == 0 and anim.ease_out(1) == 1 and anim.ease_out(0.5) > 0.5
+
+
+def test_flex_deal_prefers_cheaper_conditioned_combo(env):
+    s, db, fake, eng, sent, opened = env
+    from farehunt.sources.base import make_leg
+    t = dt.date.today()
+    for i in range(1, 40):
+        d = (t + dt.timedelta(days=i)).isoformat()
+        fake.cal_out[d] = 90000
+        fake.cal_back[d] = 90000
+    cheap = (t + dt.timedelta(days=20)).isoformat()
+    fake.cal_out[cheap] = 30000
+    fake.s_price = 300000                         # round trip
+    back_day = (t + dt.timedelta(days=23)).isoformat()
+
+    def nav(w, d, r):
+        if r:
+            return []
+        if w["origin"] == "OSA":                  # return leg (reversed route)
+            return [Offer("naver", 80000, d, "", airline="진에어", url="nb", depart_time=f"{d} 19:00",
+                          extra={"legs": [make_leg("진에어", "LJ 1", "KIX", "ICN", f"{d} 19:00", f"{d} 21:00", 120)]})]
+        return [Offer("naver", 70000, d, "", airline="진에어", url="no", depart_time=f"{d} 10:00",
+                      extra={"legs": [make_leg("진에어", "LJ 2", "ICN", "KIX", f"{d} 10:00", f"{d} 12:00", 120)]})]
+    fake.naver = nav
+    w = new_watch(mode="flex", origin="SEL", destination="OSA", flex_days_ahead=30, flex_trip_min=3, flex_trip_max=3,
+                  include_bag=True, return_hours=[17, 23], sources={"google": False, "skyscanner": True, "naver": True})
+    eng.check_watch(w)
+    msg = sent[-1][2]
+    assert "150,000원</b>  편도 2장" in msg and "가는 편</b> 70,000원" in msg and "오는 편</b> 80,000원" in msg
+    assert "같은 날짜 왕복 최저가는 380,000원" in msg   # 300,000 + estimated bags
