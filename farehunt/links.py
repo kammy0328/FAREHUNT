@@ -3,16 +3,17 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-from .config import CITY_AIRPORTS
 from .sources import naver
+
+
+# Skyscanner's "any airport" city codes (not a fixed pattern, so listed explicitly)
+SKY_CITY = {"SEL": "sela", "OSA": "osaa", "TYO": "tyoa", "BKK": "bkkt", "TPE": "tpet", "SHA": "csha",
+            "BJS": "bjsa", "LON": "lond", "PAR": "pari", "NYC": "nyca"}
 
 
 def _sky_code(code: str) -> str:
     code = code.strip().upper()
-    # multi-airport cities use Skyscanner's "any airport" code: SEL -> sela, OSA -> osaa
-    if "," in CITY_AIRPORTS.get(code, ""):
-        return (code + "a").lower()
-    return code.lower()
+    return SKY_CITY.get(code, code.lower())
 
 
 def skyscanner(origin, dest, depart, ret="", adults=1) -> str:

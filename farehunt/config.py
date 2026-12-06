@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 
 def app_dir() -> Path:
@@ -62,14 +62,14 @@ def new_watch(**kw) -> dict:
         "flex_trip_max": 6,
         "adults": 1,
         "nonstop_only": False,
-        "outbound_hours": None,       # [9, 16] -> outbound departs 09:00~16:59 (None = any time)
-        "return_hours": None,         # [17, 23] -> return departs 17:00~23:59
+        "outbound_hours": [9, 16],    # outbound departs 09:00~16:59 (None = any time)
+        "return_hours": [17, 23],     # return departs 17:00~23:59
         "include_bag": True,          # compare prices with 1 checked bag per person each way
         "target_price": 0,            # KRW, 0 = off. At/below this = 역대급 alert
         "deal_pct": 15,               # % below recent median -> 특가
         "mega_pct": 30,               # % below recent median and new all-time low -> 역대급
-        "sources": {"google": True, "skyscanner": True, "naver": False},
-        "interval_hours": 8,
+        "sources": {"google": True, "skyscanner": True, "naver": True},
+        "interval_hours": 12,
         "auto_open_on_mega": True,
         "note": "",
     }

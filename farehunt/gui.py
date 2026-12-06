@@ -17,6 +17,8 @@ from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERS
 from .db import DB
 from .engine import Engine, fmt
 from .links import all_links
+from . import places
+from .pickers import DateRangePicker, PlacePicker
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
 
@@ -173,219 +175,328 @@ def entry(master, value="", width=200, placeholder="", show=None):
 
 # ====================================================================== watch editor
 class WatchEditor(ctk.CTkToplevel):
+    HOURS = ["상관없음"] + [f"{h}시" for h in range(24)]
+    PRESETS = [("상관없음", None), ("오전 6~12시", [6, 12]), ("낮 9~16시", [9, 16]),
+               ("오후 12~18시", [12, 18]), ("저녁 17~23시", [17, 23])]
+    INTERVALS = ["3", "6", "8", "12", "24", "48"]
+
     def __init__(self, app, watch: dict):
         super().__init__(app)
         self.app, self.w = app, dict(watch)
-        self.title("감시 편집")
-        self.geometry("560x780")
+        self.title("감시 편집" if any(x["id"] == watch["id"] for x in app.s.watches()) else "감시 추가")
+        self.geometry("680x860")
+        self.minsize(640, 600)
         self.configure(fg_color=BG)
         self.transient(app)
         self.after(50, self.grab_set)
+        w = self.w
+        self.auto_name = w["name"] in ("새 감시", "") or w["name"] == self._auto_name(w["origin"], w["destination"], w["mode"])
 
         body = ctk.CTkScrollableFrame(self, fg_color=BG)
-        body.pack(fill="both", expand=True, padx=18, pady=(18, 0))
+        body.pack(fill="both", expand=True, padx=14, pady=(14, 0))
         self.body = body
-        w = self.w
 
-        def row(title, widget_factory, hint=None):
-            f = ctk.CTkFrame(body, fg_color="transparent")
-            f.pack(fill="x", pady=6)
-            label(f, title, 12, MUTED).pack(anchor="w")
-            wd = widget_factory(f)
-            wd.pack(anchor="w", pady=(3, 0))
+        def section(title, hint=None):
+            c = ctk.CTkFrame(body, fg_color=CARD, corner_radius=12)
+            c.pack(fill="x", padx=4, pady=6)
+            label(c, title, 14, weight="bold").pack(anchor="w", padx=16, pady=(12, 0))
             if hint:
-                label(f, hint, 11, MUTED).pack(anchor="w")
-            return wd
+                label(c, hint, 11, MUTED, wraplength=580, justify="left").pack(anchor="w", padx=16)
+            inner = ctk.CTkFrame(c, fg_color="transparent")
+            inner.pack(fill="x", padx=16, pady=(8, 14))
+            return inner
 
-        self.e_name = row("이름", lambda f: entry(f, w["name"], 480))
-        f = ctk.CTkFrame(body, fg_color="transparent")
-        f.pack(fill="x", pady=6)
-        label(f, "출발 / 도착 (공항 또는 도시 코드, 예: OSA, SEL, KIX, ICN)", 12, MUTED).pack(anchor="w")
-        rr = ctk.CTkFrame(f, fg_color="transparent")
-        rr.pack(anchor="w", pady=(3, 0))
-        self.e_from = entry(rr, w["origin"], 120)
-        self.e_from.pack(side="left")
-        label(rr, "  →  ", 14, MUTED).pack(side="left")
-        self.e_to = entry(rr, w["destination"], 120)
-        self.e_to.pack(side="left")
+        # ---------------- route
+        s = section("어디로?", "도시 이름, 초성(ㅇㅅㅋ), 영어, 공항 코드, 국가 이름으로 찾을 수 있어요")
+        route = ctk.CTkFrame(s, fg_color="transparent")
+        route.pack(fill="x")
+        self.p_from = PlacePicker(route, self, "출발", w["origin"], self._route_changed, width=230,
+                                  exclude=lambda: self.p_to.get())
+        self.p_from.pack(side="left", anchor="n")
+        ctk.CTkButton(route, text="⇄", width=40, height=40, corner_radius=9, fg_color=CARD_HI, hover_color=LINE,
+                      font=font(16, "bold"), command=self._swap).pack(side="left", padx=10, pady=(19, 0), anchor="n")
+        self.p_to = PlacePicker(route, self, "도착", w["destination"], self._route_changed, width=230,
+                                exclude=lambda: self.p_from.get())
+        self.p_to.pack(side="left", anchor="n")
+        row = ctk.CTkFrame(s, fg_color="transparent")
+        row.pack(fill="x", pady=(8, 0))
+        label(row, "국가로 찾기", 12, MUTED).pack(side="left")
+        self.country = ctk.CTkOptionMenu(row, values=places.countries(), width=150, height=30,
+                                         fg_color=CARD_HI, button_color=LINE, button_hover_color=ACCENT,
+                                         dropdown_fg_color=CARD_HI, font=font(12), dropdown_font=font(12),
+                                         command=lambda c: self.p_to.show_country(c))
+        self.country.set("도착 국가 선택")
+        self.country.pack(side="left", padx=8)
+        pop = ctk.CTkFrame(s, fg_color="transparent")
+        pop.pack(fill="x", pady=(8, 0))
+        label(pop, "인기", 12, MUTED).pack(side="left", padx=(0, 6))
+        for p in places.POPULAR:
+            if p.country == "한국":
+                continue
+            SmallBtn(pop, p.name, lambda c=p.code: self.p_to.set(c)).pack(side="left", padx=2)
 
+        # ---------------- when
+        s = section("언제?")
         self.mode = ctk.StringVar(value="상시 감시" if w["mode"] == "flex" else "날짜 지정")
-        row("방식", lambda f: ctk.CTkSegmentedButton(
-            f, values=["날짜 지정", "상시 감시"], variable=self.mode, command=lambda _: self._toggle_mode(),
-            font=font(12, "bold"), selected_color=ACCENT, selected_hover_color=ACCENT_HI,
-            unselected_color=CARD_HI, unselected_hover_color=LINE))
+        ctk.CTkSegmentedButton(s, values=["날짜 지정", "상시 감시"], variable=self.mode,
+                               command=lambda _: self._toggle_mode(), font=font(12, "bold"), height=34,
+                               selected_color=ACCENT, selected_hover_color=ACCENT_HI,
+                               unselected_color=CARD_HI, unselected_hover_color=LINE).pack(anchor="w")
+        self.when = ctk.CTkFrame(s, fg_color="transparent")
+        self.when.pack(fill="x", pady=(10, 0))
 
-        self.fixed_box = ctk.CTkFrame(body, fg_color=CARD, corner_radius=10)
-        label(self.fixed_box, "날짜 (한 줄에 하나, 편도는 귀국일 생략)", 12, MUTED).pack(anchor="w", padx=12, pady=(10, 2))
-        self.t_dates = ctk.CTkTextbox(self.fixed_box, height=90, fg_color=PANEL, border_color=LINE, border_width=1,
-                                      font=font(12), text_color=TEXT)
-        self.t_dates.pack(fill="x", padx=12, pady=(0, 4))
-        self.t_dates.insert("1.0", "\n".join(f"{p[0]} ~ {p[1]}" if len(p) > 1 and p[1] else p[0]
-                                             for p in w.get("date_pairs", [])))
-        label(self.fixed_box, "예: 2027-02-07 ~ 2027-02-11", 11, MUTED).pack(anchor="w", padx=12, pady=(0, 10))
+        self.fixed_box = ctk.CTkFrame(self.when, fg_color="transparent")
+        self.pairs = [list(p) + ([""] if len(p) == 1 else []) for p in w.get("date_pairs", [])]
+        self.pairs_frame = ctk.CTkFrame(self.fixed_box, fg_color="transparent")
+        self.pairs_frame.pack(fill="x")
+        Btn(self.fixed_box, "+ 날짜 추가 (달력)", self._add_dates, "primary", width=150).pack(anchor="w", pady=(6, 0))
 
-        self.flex_box = ctk.CTkFrame(body, fg_color=CARD, corner_radius=10)
-        fr = ctk.CTkFrame(self.flex_box, fg_color="transparent")
-        fr.pack(fill="x", padx=12, pady=10)
-        label(fr, "앞으로", 12).pack(side="left")
-        self.e_days = entry(fr, w["flex_days_ahead"], 60)
-        self.e_days.pack(side="left", padx=6)
-        label(fr, "일 출발 · 여행", 12).pack(side="left")
-        self.e_tmin = entry(fr, w["flex_trip_min"], 44)
-        self.e_tmin.pack(side="left", padx=6)
-        label(fr, "~", 12).pack(side="left")
-        self.e_tmax = entry(fr, w["flex_trip_max"], 44)
-        self.e_tmax.pack(side="left", padx=6)
-        label(fr, "일", 12).pack(side="left")
-        self.mode_anchor = ctk.CTkFrame(body, fg_color="transparent", height=1)
-        self.mode_anchor.pack(fill="x")
+        self.flex_box = ctk.CTkFrame(self.when, fg_color="transparent")
+        r = ctk.CTkFrame(self.flex_box, fg_color="transparent")
+        r.pack(fill="x")
+        self.l_days = label(r, "", 13, TEXT, "bold")
+        self.l_days.pack(anchor="w")
+        self.s_days = ctk.CTkSlider(r, from_=14, to=180, number_of_steps=166, width=420, progress_color=ACCENT,
+                                    button_color=ACCENT, button_hover_color=ACCENT_HI,
+                                    command=lambda v: self._days_changed())
+        self.s_days.set(int(w["flex_days_ahead"]))
+        self.s_days.pack(anchor="w", pady=(4, 8))
+        r2 = ctk.CTkFrame(self.flex_box, fg_color="transparent")
+        r2.pack(fill="x")
+        label(r2, "여행 기간", 12).pack(side="left")
+        nights = [f"{n}박 {n + 1}일" for n in range(1, 15)]
+        self.o_tmin = self._menu(r2, nights, f"{int(w['flex_trip_min'])}박 {int(w['flex_trip_min']) + 1}일", 110)
+        self.o_tmin.pack(side="left", padx=8)
+        label(r2, "~", 12).pack(side="left")
+        self.o_tmax = self._menu(r2, nights, f"{int(w['flex_trip_max'])}박 {int(w['flex_trip_max']) + 1}일", 110)
+        self.o_tmax.pack(side="left", padx=8)
 
-        f = ctk.CTkFrame(body, fg_color="transparent")
-        f.pack(fill="x", pady=6)
-        label(f, "조건", 12, MUTED).pack(anchor="w")
-        g = ctk.CTkFrame(f, fg_color="transparent")
-        g.pack(anchor="w", pady=(3, 0))
-        label(g, "성인", 12).grid(row=0, column=0, sticky="w")
-        self.e_adults = entry(g, w["adults"], 50)
-        self.e_adults.grid(row=0, column=1, padx=(6, 18))
-        oh, rh = w.get("outbound_hours") or ["", ""], w.get("return_hours") or ["", ""]
-        label(g, "가는 편 출발", 12).grid(row=0, column=2, sticky="w")
-        self.e_oh1 = entry(g, oh[0], 44, "-")
-        self.e_oh1.grid(row=0, column=3, padx=(6, 2))
-        label(g, "~", 12).grid(row=0, column=4)
-        self.e_oh2 = entry(g, oh[1], 44, "-")
-        self.e_oh2.grid(row=0, column=5, padx=(2, 4))
-        label(g, "시", 12).grid(row=0, column=6, sticky="w")
-        label(g, "오는 편 출발", 12).grid(row=1, column=2, sticky="w", pady=(6, 0))
-        self.e_rh1 = entry(g, rh[0], 44, "-")
-        self.e_rh1.grid(row=1, column=3, padx=(6, 2), pady=(6, 0))
-        label(g, "~", 12).grid(row=1, column=4, pady=(6, 0))
-        self.e_rh2 = entry(g, rh[1], 44, "-")
-        self.e_rh2.grid(row=1, column=5, padx=(2, 4), pady=(6, 0))
-        label(g, "시", 12).grid(row=1, column=6, sticky="w", pady=(6, 0))
+        # ---------------- conditions
+        s = section("조건")
+        self.time_rows = {}
+        for key, title in (("outbound_hours", "가는 편 출발"), ("return_hours", "오는 편 출발")):
+            f = ctk.CTkFrame(s, fg_color="transparent")
+            f.pack(fill="x", pady=3)
+            label(f, title, 12, width=90, anchor="w").pack(side="left")
+            rng = w.get(key)
+            a = self._menu(f, self.HOURS, f"{rng[0]}시" if rng else "상관없음", 92)
+            a.pack(side="left")
+            label(f, "~", 12).pack(side="left", padx=4)
+            b = self._menu(f, self.HOURS, f"{rng[1]}시" if rng else "상관없음", 92)
+            b.pack(side="left")
+            pf = ctk.CTkFrame(s, fg_color="transparent")
+            pf.pack(fill="x", padx=(90, 0), pady=(0, 6))
+            for name, val in self.PRESETS:
+                SmallBtn(pf, name, lambda a=a, b=b, v=val: (a.set(f"{v[0]}시" if v else "상관없음"),
+                                                          b.set(f"{v[1]}시" if v else "상관없음"),
+                                                          self._update_cost())).pack(side="left", padx=2)
+            self.time_rows[key] = (a, b)
+        f = ctk.CTkFrame(s, fg_color="transparent")
+        f.pack(fill="x", pady=(6, 0))
+        label(f, "인원", 12, width=90, anchor="w").pack(side="left")
+        self.o_adults = self._menu(f, [f"성인 {n}명" for n in range(1, 10)], f"성인 {w['adults']}명", 110)
+        self.o_adults.pack(side="left")
         self.v_nonstop = ctk.BooleanVar(value=w["nonstop_only"])
-        ctk.CTkCheckBox(g, text="직항만", variable=self.v_nonstop, font=font(12), fg_color=ACCENT,
-                        hover_color=ACCENT_HI).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ctk.CTkCheckBox(f, text="직항만", variable=self.v_nonstop, font=font(12), fg_color=ACCENT,
+                        hover_color=ACCENT_HI).pack(side="left", padx=16)
         self.v_bag = ctk.BooleanVar(value=w.get("include_bag", True))
-        ctk.CTkCheckBox(f, text="위탁수하물 1개 포함 가격으로 비교 (요금표는 설정에서 수정)", variable=self.v_bag,
-                        font=font(12), fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(8, 0))
-        label(f, "시간은 비워두면 상관없음. 예: 가는 편 9~16 → 09:00~16:59 출발", 11, MUTED).pack(anchor="w", pady=(4, 0))
+        ctk.CTkCheckBox(s, text="위탁수하물 1개 포함 가격으로 비교 (요금표는 설정에서 수정)", variable=self.v_bag,
+                        font=font(12), fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(10, 0))
 
-        f = ctk.CTkFrame(body, fg_color="transparent")
-        f.pack(fill="x", pady=6)
-        label(f, "알림 기준", 12, MUTED).pack(anchor="w")
-        g = ctk.CTkFrame(f, fg_color="transparent")
-        g.pack(anchor="w", pady=(3, 0))
-        label(g, "특가: 평소보다", 12).grid(row=0, column=0, sticky="w")
-        self.e_deal = entry(g, w["deal_pct"], 50)
-        self.e_deal.grid(row=0, column=1, padx=6)
-        label(g, "% 이상 쌀 때", 12).grid(row=0, column=2, sticky="w")
-        label(g, "역대급: 평소보다", 12).grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.e_mega = entry(g, w["mega_pct"], 50)
-        self.e_mega.grid(row=1, column=1, padx=6, pady=(6, 0))
-        label(g, "% 이상 + 최저가 갱신", 12).grid(row=1, column=2, sticky="w", pady=(6, 0))
-        label(g, "목표가 (원, 0=끔)", 12).grid(row=2, column=0, sticky="w", pady=(6, 0))
-        self.e_target = entry(g, w.get("target_price") or 0, 110)
-        self.e_target.grid(row=2, column=1, columnspan=2, sticky="w", padx=6, pady=(6, 0))
+        # ---------------- alerts
+        s = section("알림 기준", "평소 가격(최근 30일 중앙값)보다 얼마나 싸면 알릴지 정해요")
+        self.l_deal = label(s, "", 12)
+        self.l_deal.pack(anchor="w")
+        self.s_deal = ctk.CTkSlider(s, from_=5, to=50, number_of_steps=45, width=420, progress_color=GOOD,
+                                    button_color=GOOD, button_hover_color=GOOD, command=lambda v: self._pct_changed())
+        self.s_deal.set(float(w["deal_pct"]))
+        self.s_deal.pack(anchor="w", pady=(2, 8))
+        self.l_mega = label(s, "", 12)
+        self.l_mega.pack(anchor="w")
+        self.s_mega = ctk.CTkSlider(s, from_=10, to=70, number_of_steps=60, width=420, progress_color=ACCENT,
+                                    button_color=ACCENT, button_hover_color=ACCENT_HI, command=lambda v: self._pct_changed())
+        self.s_mega.set(float(w["mega_pct"]))
+        self.s_mega.pack(anchor="w", pady=(2, 8))
+        f = ctk.CTkFrame(s, fg_color="transparent")
+        f.pack(fill="x")
+        label(f, "목표가", 12, width=90, anchor="w").pack(side="left")
+        self.e_target = entry(f, f"{int(w.get('target_price') or 0):,}" if w.get("target_price") else "", 140, "없음")
+        self.e_target.pack(side="left")
+        label(f, "원 이하면 무조건 역대급 알림", 12, MUTED).pack(side="left", padx=8)
+        self.v_open = ctk.BooleanVar(value=w.get("auto_open_on_mega", True))
+        ctk.CTkCheckBox(s, text="역대급 특가면 예약 페이지 자동으로 열기", variable=self.v_open, font=font(12),
+                        fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(10, 0))
 
-        f = ctk.CTkFrame(body, fg_color="transparent")
-        f.pack(fill="x", pady=6)
-        label(f, "조회 사이트", 12, MUTED).pack(anchor="w")
-        g = ctk.CTkFrame(f, fg_color="transparent")
-        g.pack(anchor="w", pady=(3, 0))
+        # ---------------- sources
+        s = section("조회 사이트 · 주기")
         src = w.get("sources", {})
         self.v_src = {}
-        for i, (k, t) in enumerate([("skyscanner", "스카이스캐너 (트립닷컴·익스피디아 등 포함)"),
-                                     ("google", "구글 항공편"), ("naver", "네이버 항공권 (국내 여행사 포함, 조회에 1분 정도)")]):
+        for k, t in [("skyscanner", "스카이스캐너 (트립닷컴·익스피디아 등 판매처 포함)"),
+                     ("google", "구글 항공편"), ("naver", "네이버 항공권 (국내 여행사 포함, 조회에 1분 정도)")]:
             v = ctk.BooleanVar(value=bool(src.get(k)))
             v.trace_add("write", lambda *_: self._update_cost())
             self.v_src[k] = v
-            ctk.CTkCheckBox(g, text=t, variable=v, font=font(12), fg_color=ACCENT,
-                            hover_color=ACCENT_HI).grid(row=i, column=0, sticky="w", pady=2)
-
-        f = ctk.CTkFrame(body, fg_color="transparent")
-        f.pack(fill="x", pady=6)
-        g = ctk.CTkFrame(f, fg_color="transparent")
-        g.pack(anchor="w")
-        label(g, "확인 주기", 12).pack(side="left")
-        self.e_int = entry(g, w["interval_hours"], 60)
-        self.e_int.pack(side="left", padx=6)
-        label(g, "시간마다", 12).pack(side="left")
-        for e in (self.e_int, self.e_days):
-            e.bind("<KeyRelease>", lambda _e: self._update_cost())
-        self.t_dates.bind("<KeyRelease>", lambda _e: self._update_cost())
-        self.v_open = ctk.BooleanVar(value=w.get("auto_open_on_mega", True))
-        ctk.CTkCheckBox(f, text="역대급 특가면 예약 페이지 자동으로 열기", variable=self.v_open, font=font(12),
-                        fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(8, 0))
-        self.l_cost = label(f, "", 11, MUTED, justify="left")
+            ctk.CTkCheckBox(s, text=t, variable=v, font=font(12), fg_color=ACCENT,
+                            hover_color=ACCENT_HI).pack(anchor="w", pady=2)
+        f = ctk.CTkFrame(s, fg_color="transparent")
+        f.pack(fill="x", pady=(8, 0))
+        iv = f"{float(w['interval_hours']):g}"
+        self.o_int = self._menu(f, [f"{x}시간마다" for x in self.INTERVALS] + ([] if iv in self.INTERVALS else [f"{iv}시간마다"]),
+                                f"{iv}시간마다", 130)
+        self.o_int.pack(side="left")
+        self.l_cost = label(s, "", 11, MUTED, justify="left", wraplength=580)
         self.l_cost.pack(anchor="w", pady=(8, 0))
 
-        self.e_note = row("메모", lambda f: entry(f, w.get("note", ""), 480))
+        # ---------------- name
+        s = section("이름 · 메모")
+        self.e_name = entry(s, w["name"], 560, "자동으로 지어져요")
+        self.e_name.pack(anchor="w")
+        self.e_name.bind("<Key>", lambda _e: setattr(self, "auto_name", False))
+        self.e_note = entry(s, w.get("note", ""), 560, "메모 (선택)")
+        self.e_note.pack(anchor="w", pady=(6, 0))
 
         bar = ctk.CTkFrame(self, fg_color=BG)
-        bar.pack(fill="x", padx=18, pady=14)
+        bar.pack(fill="x", padx=18, pady=12)
         self.l_err = label(bar, "", 12, BAD)
         self.l_err.pack(side="left")
         Btn(bar, "저장", self._save, "primary").pack(side="right")
         Btn(bar, "취소", self.destroy).pack(side="right", padx=8)
+
+        self._render_pairs()
+        self._days_changed()
+        self._pct_changed()
         self._toggle_mode()
+        self.bind("<Button-1>", self._click_outside, add="+")
+
+    # ------------------------------------------------------------------ helpers
+    def _menu(self, parent, values, current, width):
+        m = ctk.CTkOptionMenu(parent, values=values, width=width, height=32, fg_color=CARD_HI, button_color=LINE,
+                              button_hover_color=ACCENT, dropdown_fg_color=CARD_HI, font=font(12),
+                              dropdown_font=font(12), command=lambda _v: self._update_cost())
+        m.set(current)
+        return m
+
+    def _click_outside(self, e):
+        for p in (self.p_from, self.p_to):
+            if p.popup and not str(e.widget).startswith(str(p.popup)) and not str(e.widget).startswith(str(p.entry)):
+                p._commit_typed()
+                p.close()
+
+    @staticmethod
+    def _auto_name(o, d, mode):
+        return f"{places.describe(o).split(' (')[0]}→{places.describe(d).split(' (')[0]} {'상시' if mode == 'flex' else '일정'}"
+
+    def _route_changed(self):
+        if getattr(self, "auto_name", False) and hasattr(self, "e_name"):
+            self.e_name.delete(0, "end")
+            self.e_name.insert(0, self._auto_name(self.p_from.get(), self.p_to.get(),
+                                                   "flex" if self.mode.get() == "상시 감시" else "fixed"))
+
+    def _swap(self):
+        a, b = self.p_from.get(), self.p_to.get()
+        self.p_from.set(b)
+        self.p_to.set(a)
 
     def _toggle_mode(self):
         flex = self.mode.get() == "상시 감시"
         self.fixed_box.pack_forget()
         self.flex_box.pack_forget()
-        (self.flex_box if flex else self.fixed_box).pack(fill="x", pady=6, before=self.mode_anchor)
+        (self.flex_box if flex else self.fixed_box).pack(fill="x")
+        self._route_changed()
         self._update_cost()
 
-    def _collect(self, strict=False):
-        def num(e, cast=int, allow_blank=False, default=0):
-            t = e.get().strip().replace(",", "")
-            if t in ("", "-"):
-                if allow_blank:
-                    return None
-                if strict:
-                    raise ValueError("빈 칸이 있어요")
-                return default
-            return cast(t)
+    def _days_changed(self):
+        d = int(self.s_days.get())
+        self.l_days.configure(text=f"오늘부터 {d}일 안에 출발하는 모든 날짜를 매번 훑어요 (~{(dt.date.today() + dt.timedelta(days=d)):%m/%d})")
+        self._update_cost()
 
+    def _pct_changed(self):
+        self.l_deal.configure(text=f"특가: 평소보다 {int(self.s_deal.get())}% 이상 쌀 때")
+        self.l_mega.configure(text=f"역대급: 평소보다 {int(self.s_mega.get())}% 이상 싸고 최저가 갱신일 때")
+
+    def _render_pairs(self):
+        for c in self.pairs_frame.winfo_children():
+            c.destroy()
+        if not self.pairs:
+            label(self.pairs_frame, "아직 날짜가 없어요. 달력에서 골라주세요.", 12, MUTED).pack(anchor="w")
+        for i, (dep, ret) in enumerate(self.pairs):
+            chip = ctk.CTkFrame(self.pairs_frame, fg_color=PANEL, corner_radius=9)
+            chip.pack(fill="x", pady=3)
+            try:
+                d0 = dt.date.fromisoformat(dep)
+                txt = date_txt(dep, ret)
+                if ret:
+                    n = (dt.date.fromisoformat(ret) - d0).days
+                    txt += f"   ·   {n}박 {n + 1}일"
+                else:
+                    txt += "   ·   편도"
+                if d0 <= dt.date.today():
+                    txt += "   ·   지난 날짜"
+            except ValueError:
+                txt = f"{dep} ~ {ret}"
+            label(chip, txt, 13, TEXT, "bold").pack(side="left", padx=12, pady=8)
+            SmallBtn(chip, "삭제", lambda i=i: self._del_pair(i), "danger").pack(side="right", padx=8)
+            SmallBtn(chip, "변경", lambda i=i: self._edit_pair(i)).pack(side="right")
+        self._update_cost()
+
+    def _add_dates(self):
+        def done(dep, ret):
+            if [dep, ret] not in self.pairs:
+                self.pairs.append([dep, ret])
+                self.pairs.sort()
+            self._render_pairs()
+        last = self.pairs[-1] if self.pairs else None
+        DateRangePicker(self, done, dt.date.fromisoformat(last[0]) if last else None)
+
+    def _edit_pair(self, i):
+        dep, ret = self.pairs[i]
+
+        def done(d, r):
+            self.pairs[i] = [d, r]
+            self.pairs.sort()
+            self._render_pairs()
+        try:
+            DateRangePicker(self, done, dt.date.fromisoformat(dep), dt.date.fromisoformat(ret) if ret else None)
+        except ValueError:
+            DateRangePicker(self, done)
+
+    def _del_pair(self, i):
+        self.pairs.pop(i)
+        self._render_pairs()
+
+    @staticmethod
+    def _hour(v):
+        return None if v == "상관없음" else int(v.rstrip("시"))
+
+    def _collect(self):
         w = dict(self.w)
-        w["name"] = self.e_name.get().strip() or "감시"
-        w["origin"] = self.e_from.get().strip().upper()
-        w["destination"] = self.e_to.get().strip().upper()
+        w["origin"] = self.p_from.get()
+        w["destination"] = self.p_to.get()
         w["mode"] = "flex" if self.mode.get() == "상시 감시" else "fixed"
-        pairs = []
-        for ln in self.t_dates.get("1.0", "end").splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            parts = [p.strip() for p in ln.replace("~", " ").split() if p.strip()]
-            for p in parts:
-                dt.date.fromisoformat(p)
-            pairs.append([parts[0], parts[1] if len(parts) > 1 else ""])
-        w["date_pairs"] = pairs
-        w["flex_days_ahead"] = num(self.e_days, default=90)
-        w["flex_trip_min"] = num(self.e_tmin, default=3)
-        w["flex_trip_max"] = num(self.e_tmax, default=6)
-        w["adults"] = num(self.e_adults, default=1)
-        def rng(a, b):
-            x, y = num(a, allow_blank=True), num(b, allow_blank=True)
-            if x is None and y is None:
-                return None
-            return [0 if x is None else x, 23 if y is None else y]
-        w["outbound_hours"] = rng(self.e_oh1, self.e_oh2)
-        w["return_hours"] = rng(self.e_rh1, self.e_rh2)
-        w["include_bag"] = self.v_bag.get()
+        w["date_pairs"] = [list(p) for p in self.pairs]
+        w["flex_days_ahead"] = int(self.s_days.get())
+        w["flex_trip_min"] = int(self.o_tmin.get().split("박")[0])
+        w["flex_trip_max"] = int(self.o_tmax.get().split("박")[0])
+        w["adults"] = int(self.o_adults.get().replace("성인", "").replace("명", "").strip())
+        for key, (a, b) in self.time_rows.items():
+            x, y = self._hour(a.get()), self._hour(b.get())
+            w[key] = None if x is None and y is None else [0 if x is None else x, 23 if y is None else y]
         w["nonstop_only"] = self.v_nonstop.get()
-        w["deal_pct"] = num(self.e_deal, float, default=15)
-        w["mega_pct"] = num(self.e_mega, float, default=30)
-        w["target_price"] = num(self.e_target, default=0)
+        w["include_bag"] = self.v_bag.get()
+        w["deal_pct"] = int(self.s_deal.get())
+        w["mega_pct"] = int(self.s_mega.get())
+        t = self.e_target.get().replace(",", "").replace("원", "").strip()
+        w["target_price"] = int(t) if t.isdigit() else 0
         w["sources"] = {k: v.get() for k, v in self.v_src.items()}
-        w["interval_hours"] = num(self.e_int, float, default=12)
+        w["interval_hours"] = float(self.o_int.get().replace("시간마다", ""))
         w["auto_open_on_mega"] = self.v_open.get()
+        w["name"] = self.e_name.get().strip() or self._auto_name(w["origin"], w["destination"], w["mode"])
         w["note"] = self.e_note.get().strip()
         return w
 
     def _update_cost(self):
+        if not hasattr(self, "l_cost") or not hasattr(self, "o_int"):
+            return
         try:
             w = self._collect()
         except Exception:
@@ -396,23 +507,27 @@ class WatchEditor(ctk.CTkToplevel):
 
     def _save(self):
         try:
-            w = self._collect(strict=False)
-            if len(w["origin"]) != 3 or len(w["destination"]) != 3:
-                raise ValueError("출발/도착은 3글자 코드로 입력해 주세요")
-            if w["mode"] == "fixed" and not w["date_pairs"]:
-                raise ValueError("날짜를 하나 이상 입력해 주세요")
-            if w["flex_trip_min"] > w["flex_trip_max"]:
-                raise ValueError("여행 일수 범위를 확인해 주세요")
-            for h in [*(w["outbound_hours"] or []), *(w["return_hours"] or [])]:
-                if not 0 <= h <= 23:
-                    raise ValueError("시간은 0~23 사이로 입력해 주세요")
-            if not any(w["sources"].values()):
-                raise ValueError("조회 사이트를 하나 이상 켜 주세요")
+            w = self._collect()
         except ValueError as e:
-            msg = str(e)
-            if "isoformat" in msg or "Invalid" in msg:
-                msg = "날짜 형식은 2027-02-07 처럼 입력해 주세요"
-            self.l_err.configure(text=msg)
+            self.l_err.configure(text=f"입력값을 확인해 주세요 ({e})")
+            return
+        err = None
+        if len(w["origin"]) != 3 or len(w["destination"]) != 3:
+            err = "출발지와 도착지를 골라주세요"
+        elif w["origin"] == w["destination"]:
+            err = "출발지와 도착지가 같아요"
+        elif w["mode"] == "fixed" and not w["date_pairs"]:
+            err = "날짜를 하나 이상 추가해 주세요"
+        elif w["flex_trip_min"] > w["flex_trip_max"]:
+            err = "여행 기간 범위를 확인해 주세요"
+        elif w["deal_pct"] >= w["mega_pct"]:
+            err = "역대급 기준이 특가 기준보다 커야 해요"
+        elif not any(w["sources"].values()):
+            err = "조회 사이트를 하나 이상 켜 주세요"
+        elif w["mode"] == "flex" and not w["sources"].get("skyscanner"):
+            err = "상시 감시는 스카이스캐너가 켜져 있어야 해요"
+        if err:
+            self.l_err.configure(text=err)
             return
         old = next((x for x in self.app.s.watches() if x["id"] == w["id"]), None)
         if old and (old["origin"], old["destination"], old["flex_days_ahead"]) != (w["origin"], w["destination"], w["flex_days_ahead"]):

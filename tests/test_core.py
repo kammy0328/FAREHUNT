@@ -339,7 +339,8 @@ def test_chart_renders(tmp_path):
 def test_settings_migration(tmp_path):
     import json
     p = tmp_path / "s.json"
-    p.write_text(json.dumps({"watches": [dict(new_watch(), outbound_after_hour=9, return_after_hour=17)]}))
+    old = {k: v for k, v in new_watch().items() if k not in ("outbound_hours", "return_hours")}
+    p.write_text(json.dumps({"watches": [dict(old, outbound_after_hour=9, return_after_hour=17)]}))
     w = Settings(p).watches()[0]
     assert w["outbound_hours"] == [9, 23] and w["return_hours"] == [17, 23]
     assert "return_after_hour" not in w
@@ -417,3 +418,17 @@ def test_flex_quiet_run_checks_round_trip_with_naver_only(env):
     assert "왕복 확인 230,000원 (네이버)" in msg and sent == []
     cal = [r for r in db.latest(w["id"], 10) if r["source"] == "calendar"][0]
     assert "rtn=1" in cal["url"]
+
+
+def test_place_search_choseong():
+    from farehunt import places
+    assert places.search("ㅇㅅㅋ")[0].code == "OSA"
+    assert places.search("오사")[0].code == "OSA"
+    assert places.search("tokyo")[0].code == "TYO"
+    assert places.search("kix")[0].code == "KIX"
+    assert places.search("ㄷㄴ")[0].code == "DAD"
+    assert {p.country for p in places.search("일본", 20)} == {"일본"}
+    assert places.search("ㅇㅂ")[0].country == "일본"          # country 초성
+    assert places.fuzzy_find("ㅎㅋ", "후쿠오카") == 0
+    assert places.describe("OSA") == "오사카 (OSA)" and places.describe("XYZ") == "XYZ"
+    assert len({p.code for p in places.PLACES}) == len(places.PLACES)
