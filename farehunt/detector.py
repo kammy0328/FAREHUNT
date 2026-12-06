@@ -276,11 +276,11 @@ def weekday_text(out_pat: dict | None, back_pat: dict | None) -> str | None:
 
 # ---------------------------------------------------------------- one-glance verdict
 GRADES = {
-    5: ("무조건 사세요", "good+"),
-    4: ("싸요 · 사도 좋아요", "good"),
-    3: ("평범한 가격", "info"),
+    5: ("지금 사세요", "good+"),
+    4: ("싸요", "good"),
+    3: ("보통", "info"),
     2: ("조금 비싸요", "warn"),
-    1: ("비싸요 · 기다리세요", "bad"),
+    1: ("비싸요", "bad"),
 }
 
 
@@ -298,7 +298,7 @@ def price_grade(price: float, history: list[dict], all_time_min: float | None = 
         ref = (typical[0] + typical[1]) / 2
         lo_hist, hi_hist = min(lo_hist, typical[0]), max(hi_hist, typical[1])
     if ref is None:
-        return {"grade": 0, "label": "판단 보류", "level": "info", "pct": None, "pos": None,
+        return {"grade": 0, "label": "판단 중", "level": "info", "pct": None, "pos": None,
                 "reason": f"기록 {days}일치 · 3일 이상 쌓이면 판정해요"}
     pct = (price / ref - 1) * 100
     low = min(x for x in [all_time_min, lo_hist] if x)

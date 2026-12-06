@@ -711,7 +711,7 @@ def test_price_grade():
     now = time.time()
     hist = [{"price": 300000 + (i % 4) * 6000, "ts": now - (15 - i) * DAY} for i in range(15)]
     g = detector.price_grade(230000, hist, 300000)
-    assert g["grade"] == 5 and g["label"] == "무조건 사세요" and g["pos"] < 0.2
+    assert g["grade"] == 5 and g["label"] == "지금 사세요" and g["pos"] < 0.2
     assert detector.price_grade(306000, hist, 300000)["grade"] == 3
     assert detector.price_grade(330000, hist, 300000)["grade"] == 2
     bad = detector.price_grade(380000, hist, 300000, drop_prob={"p": 45})

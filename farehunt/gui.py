@@ -737,7 +737,7 @@ def canvas_tween(cv, item, opt, start, to, ms=130):
 class CardCanvas:
     def __init__(self, page, parent, w, width):
         self.page, self.app, self.w = page, page.app, w
-        self.W = max(int(width), px(520))
+        self.W = max(int(width), px(380))
         self.cv = tk.Canvas(parent, bg=BG, highlightthickness=0, bd=0, width=self.W, height=10)
         self.pad = px(22)
         self.n = 0
@@ -820,14 +820,22 @@ class CardCanvas:
             plus = " +1" if dep[:10] and arr[:10] and arr[:10] != dep[:10] else ""
             times.append(f"{date_txt(dep[:10])}  {dep[11:16]} {l.get('from', '')}  →  {arr[11:16]}{plus} {l.get('to', '')}")
         time_w = max(self.measure(t, 10, True) for t in times) + px(22)
+        price_w = self.measure("000,000원", 10, True) if prices else 0
+        stacked = bool(maxw) and lab_w + name_w + time_w + price_w > maxw
         for i, l in enumerate(legs):
             self.text(x, y + px(1), "가는 편" if i == 0 else "오는 편", 9, FAINT)
             fl = l.get("flight") or "편명 미확인"
-            _, fw, _ = self.text(x + lab_w, y, fl, 10, TEXT if l.get("flight") else FAINT, True)
-            self.text(x + lab_w + fw + px(8), y, l.get("airline", ""), 10, MUTED)
-            _, _, h = self.text(x + lab_w + name_w, y, times[i], 10, TEXT, True)
-            if prices and i < len(prices) and prices[i] is not None:
-                self.text(x + lab_w + name_w + time_w, y, fmt(prices[i]), 10, TEXT, True)
+            _, fw, h0 = self.text(x + lab_w, y, fl, 10, TEXT if l.get("flight") else FAINT, True)
+            _, aw, _ = self.text(x + lab_w + fw + px(8), y, l.get("airline", ""), 10, MUTED)
+            if stacked:     # narrow: price after the name, times on their own line
+                if prices and i < len(prices) and prices[i] is not None:
+                    self.text(x + lab_w + fw + aw + px(20), y, fmt(prices[i]), 10, TEXT, True)
+                y += h0 + px(2)
+                _, _, h = self.text(x + lab_w, y, times[i], 10, TEXT, True)
+            else:
+                _, _, h = self.text(x + lab_w + name_w, y, times[i], 10, TEXT, True)
+                if prices and i < len(prices) and prices[i] is not None:
+                    self.text(x + lab_w + name_w + time_w, y, fmt(prices[i]), 10, TEXT, True)
             y += h + px(2)
             stops = "직항" if not l.get("stops") else f"{l['stops']}회 경유"
             m = l.get("dur_min")
@@ -880,7 +888,7 @@ class CardCanvas:
         return detector.price_grade(r["price"], hist, db.all_time_min(self.w["id"], r["key"], r["source"], before=r["ts"] - 1),
                                     d.get("expected"), d.get("flag"), d.get("drop_prob"))
 
-    def verdict(self, x, y, g):
+    def verdict(self, x, y, g, maxw=None):
         """Big pill: 무조건 사세요 / 싸요 / 평범 / 조금 비싸요 / 비싸요, plus the reason."""
         if not g:
             return y
@@ -889,10 +897,11 @@ class CardCanvas:
         w, h = f.measure(g["label"]) + px(22), f.metrics("linespace") + px(8)
         r_ = self.rounded(x, y, x + w, y + h, px(6), fill=bg_, outline="")
         self.cv.create_text(x + w / 2, y + h / 2, text=g["label"], font=f, fill=fg)
-        self.text(x + w + px(10), y + (h - cfont(9).metrics("linespace")) / 2, g["reason"], 9, MUTED)
+        _, _, th = self.text(x + w + px(10), y + (h - cfont(9).metrics("linespace")) / 2, g["reason"], 9, MUTED,
+                             width=max(px(140), (maxw or px(600)) - w - px(10)))
         if g["grade"] == 5:
             self._pulse_rect(r_, bg_)
-        return y + h + px(10)
+        return y + max(h, th) + px(10)
 
     def gauge(self, x, y, g, width=None):
         """싸다 ━━━●━━ 비싸다 bar with the usual price marked."""
@@ -926,13 +935,29 @@ class CardCanvas:
                 self.cv.after(40, step, i + 1)
         step()
 
-    def bag_chip(self, x, y, extra):
+    def bag_label(self, extra):
         if not self.w.get("include_bag") or "bag" not in (extra or {}):
-            return self.chip(x, y, "수하물 별도", MUTED, CARD_HI)
+            return "수하물 별도", MUTED, CARD_HI
         if not extra.get("bag"):
-            return self.chip(x, y, "수하물 포함 운임", GOOD, GOOD_BG)
+            return "수하물 포함 운임", GOOD, GOOD_BG
         est = " 추정" if not extra.get("bag_known", True) else ""
-        return self.chip(x, y, f"수하물 +{extra['bag']:,.0f}원{est} 포함", WARN, WARN_BG)
+        return f"수하물 +{extra['bag']:,.0f}원{est} 포함", WARN, WARN_BG
+
+    def bag_chip(self, x, y, extra):
+        return self.chip(x, y, *self.bag_label(extra))
+
+    def chips_after_price(self, x0, maxw, cx, cy, ph, chips):
+        """Put chips after the dates on the price row; whatever does not fit goes on the next row.
+        Returns the extra height used."""
+        extra_h = 0
+        for t, fg, bg_ in chips:
+            w_ = cfont(9, True).measure(t) + px(14)
+            if cx + w_ > x0 + maxw and not extra_h:
+                cx, cy = x0, cy + px(34)
+                extra_h = px(30)
+            cw, _ = self.chip(cx, cy + px(2), t, fg, bg_)
+            cx += cw + px(8)
+        return extra_h
 
     def offer(self, x, y, maxw, r, d, caption, links_):
         ex = d.get("extra") or {}
@@ -940,15 +965,15 @@ class CardCanvas:
         self.text(x + cw, y, f"   {seller_txt(d.get('source'), d.get('agent'))} 최저  ·  {ago(r['ts'])}", 9, FAINT)
         y += ch + px(4)
         g = self.grade_for(r, d)
-        y = self.verdict(x, y + px(4), g)
+        y = self.verdict(x, y + px(4), g, maxw)
         cx, cy, ph = self.price_line(x, y, r["price"], date_txt(r["depart"], r["ret"]), f"{self.w['id']}|{r['key']}|offer")
-        self.bag_chip(cx, cy + px(2), ex)
+        y += self.chips_after_price(x, maxw, cx, cy, ph, [self.bag_label(ex)])
         y += ph + px(2)
         if "bag" in ex and ex.get("bag"):
             _, _, h = self.text(x, y, f"운임 {ex['base']:,.0f}원 + 위탁수하물 {ex['bag']:,.0f}원", 9, FAINT)
             y += h
         y = self.gauge(x, y + px(12), g, min(px(340), maxw))
-        y = self.legs(x, y + px(4), ex.get("legs"))
+        y = self.legs(x, y + px(4), ex.get("legs"), maxw=maxw)
         y = self.insights(x, y + px(4), maxw, d, r["url"] or links_["스카이스캐너"])
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=r["url"] or links_["스카이스캐너"]: webbrowser.open(u), True)
         alts = [a for a in d.get("alts") or [] if a.get("price") != r["price"] or a.get("url") != r["url"]]
@@ -1018,25 +1043,26 @@ class CardCanvas:
             self.text(x + cw, y, f"   네이버 최저  ·  가는 편·오는 편 따로 예약  ·  {ago(combo['ts'])}", 9, FAINT)
             y += ch + px(4)
             g = self.grade_for(combo, d)
-            y = self.verdict(x, y + px(4), g)
+            y = self.verdict(x, y + px(4), g, maxw)
             cx, cy, ph = self.price_line(x, y, combo["price"], date_txt(combo["depart"], combo["ret"]),
                                          f"{w['id']}|{combo['key']}|combo")
             bag = {"base": oe.get("base", 0) + be.get("base", 0), "bag": (oe.get("bag") or 0) + (be.get("bag") or 0),
                    "bag_known": oe.get("bag_known", True) and be.get("bag_known", True)} if "bag" in oe else {}
-            bw, _ = self.bag_chip(cx, cy + px(2), bag)
+            chips = [self.bag_label(bag)]
             if rt:
                 diff = rt["price"] - combo["price"]
                 if diff > 0:
-                    self.chip(cx + bw + px(8), cy + px(2), f"왕복보다 {diff:,.0f}원 저렴", GOOD, GOOD_BG)
+                    chips.append((f"왕복보다 {diff:,.0f}원 저렴", GOOD, GOOD_BG))
                 elif diff < 0:
-                    self.text(cx + bw + px(10), cy + px(4), f"왕복보다 {-diff:,.0f}원 비쌈", 9, FAINT)
+                    chips.append((f"왕복보다 {-diff:,.0f}원 비쌈", FAINT, CARD))
+            y += self.chips_after_price(x, maxw, cx, cy, ph, chips)
             y += ph + px(2)
             if bag.get("bag"):
                 _, _, h = self.text(x, y, f"운임 {bag['base']:,.0f}원 + 위탁수하물 {bag['bag']:,.0f}원", 9, FAINT)
                 y += h
             y = self.gauge(x, y + px(12), g, min(px(340), maxw))
             legs = (oe.get("legs") or [])[:1] + (be.get("legs") or [])[:1]
-            y = self.legs(x, y + px(4), legs, [o_.get("price"), b_.get("price")])
+            y = self.legs(x, y + px(4), legs, [o_.get("price"), b_.get("price")], maxw=maxw)
             bw, bh = self.button(x, y + px(2), "가는 편 예약", lambda: webbrowser.open(d.get("out_url") or links_["네이버"]), True)
             self.button(x + bw + px(8), y + px(2), "오는 편 예약", lambda: webbrowser.open(d.get("back_url") or links_["네이버"]), True)
             return y + bh + px(6)
@@ -1097,7 +1123,7 @@ class CardCanvas:
         y += px(16)
 
         chart_w, chart_h = px(380), px(160)
-        narrow = page.narrow
+        narrow = page.narrow or (W - 2 * pad - chart_w - px(28)) < px(660)
         left_w = W - 2 * pad if narrow else W - 2 * pad - chart_w - px(28)
         top = y
         blocks = []
@@ -1180,6 +1206,16 @@ class CardCanvas:
             eff = base
         return f"{base:g}시간마다" + (f" (지금은 {eff:g}시간)" if abs(eff - base) > 0.05 else "")
 
+    def info_line(self, x, y, maxw, label, text, link=None, cmd=None):
+        """'label  text ...  link ›' with the text wrapped inside the space left for it."""
+        _, lw, lh = self.text(x, y, label, 9, ACCENT, True)
+        lkw = 0
+        if link:
+            lkw, _ = self.link(x + maxw, y, link, cmd, ACCENT, ACCENT_HI, 9, True, anchor="ne")
+        tx = x + lw + px(10)
+        _, _, th = self.text(tx, y, text, 9, MUTED, width=max(px(120), x + maxw - tx - (lkw + px(14) if link else 0)))
+        return y + max(lh, th) + px(6)
+
     def insights(self, x, y, maxw, d, url_fallback):
         """Buy/wait signal, seller warnings, a better-value pick and cheaper nearby dates."""
         ex = d.get("extra") or {}
@@ -1215,41 +1251,27 @@ class CardCanvas:
             y += h_ + px(8)
         dp = d.get("drop_prob")
         if dp:
-            _, lw, lh = self.text(x, y, "추가 하락", 9, ACCENT, True)
-            self.text(x + lw, y, f"   {dp['text']}  ({dp['basis']})", 9, MUTED)
-            y += lh + px(6)
+            y = self.info_line(x, y, maxw, "추가 하락", f"{dp['text']}  ({dp['basis']})")
         wk = d.get("weekday")
         if wk:
-            _, lw, lh = self.text(x, y, "요일 패턴", 9, ACCENT, True)
-            _, _, th = self.text(x + lw, y, f"   {wk['text']}", 9, MUTED, width=maxw - lw)
-            lh = max(lh, th)
-            y += lh + px(6)
+            y = self.info_line(x, y, maxw, "요일 패턴", wk["text"])
         al = d.get("alt")
         if al:
-            _, lw, lh = self.text(x, y, "대체 공항", 9, ACCENT, True)
-            _, _, th = self.text(x + lw, y, f"   {al['name']}({al['code']}) {al['side']}  {fmt(al['total'])}  "
-                                 f"(이동비 약 {al['ground']:,.0f}원 포함 · {al['save']:,.0f}원 저렴 · {al['note']})",
-                                 9, MUTED, width=maxw - lw - px(80))
-            lh = max(lh, th)
-            self.link(x + maxw, y, "예약하기 ›", lambda u=al.get("url"): webbrowser.open(u), ACCENT, ACCENT_HI, 9, True,
-                      anchor="ne")
-            y += lh + px(6)
+            y = self.info_line(x, y, maxw, "대체 공항",
+                               f"{al['name']}({al['code']}) {al['side']}  {fmt(al['total'])}  (이동비 약 {al['ground']:,.0f}원 포함 · "
+                               f"{al['save']:,.0f}원 저렴 · {al['note']})",
+                               "예약하기 ›", lambda u=al.get("url"): webbrowser.open(u))
         vp = d.get("value_pick")
         if vp:
             fl = " / ".join(l.get("flight") or l.get("airline", "") for l in vp.get("legs") or [])
-            _, lw, lh = self.text(x, y, "가성비 추천", 9, ACCENT, True)
-            txt = f"   {fl}  {fmt(vp['price'])}  (+{vp['extra_cost']:,.0f}원 · {', '.join(vp.get('why') or [])})"
-            _, tw, th = self.text(x + lw, y, txt, 9, MUTED, width=maxw - lw - px(80))
-            lh = max(lh, th)
-            self.link(x + maxw, y, "예약하기 ›", lambda u=vp.get("url") or url_fallback: webbrowser.open(u),
-                      ACCENT, ACCENT_HI, 9, True, anchor="ne")
-            y += lh + px(6)
+            y = self.info_line(x, y, maxw, "가성비 추천",
+                               f"{fl}  {fmt(vp['price'])}  (+{vp['extra_cost']:,.0f}원 · {', '.join(vp.get('why') or [])})",
+                               "예약하기 ›", lambda u=vp.get("url") or url_fallback: webbrowser.open(u))
         nb = d.get("nearby")
         if nb:
-            _, lw, lh = self.text(x, y, "주변 날짜", 9, ACCENT, True)
-            self.text(x + lw, y, f"   {date_txt(nb['dep'], nb['ret'])} 이면 약 {nb['save']:,.0f}원 더 저렴 (편도 최저가 기준)", 9, MUTED)
-            self.link(x + maxw, y, "열기 ›", lambda u=nb.get("url"): webbrowser.open(u), ACCENT, ACCENT_HI, 9, True, anchor="ne")
-            y += lh + px(6)
+            y = self.info_line(x, y, maxw, "주변 날짜",
+                               f"{date_txt(nb['dep'], nb['ret'])} 이면 약 {nb['save']:,.0f}원 더 저렴 (편도 최저가 기준)",
+                               "열기 ›", lambda u=nb.get("url"): webbrowser.open(u))
         return y
 
     def _round_pts(self, x1, y1, x2, y2, r):
@@ -1359,9 +1381,9 @@ class WatchesPage(ctk.CTkFrame):
         self._resize_job = self.after(250, lambda: self._apply_width(e.width))
 
     def _apply_width(self, width):
-        narrow = width < self.NARROW
+        narrow = width < px(self.NARROW)
         wrap = max(width - 160, 400)
-        if narrow != self.narrow or abs(wrap - self.wrap) > 80:
+        if narrow != self.narrow or abs(wrap - self.wrap) > 24:
             self.narrow, self.wrap = narrow, wrap
             self.refresh()
 
@@ -2018,13 +2040,6 @@ class App(ctk.CTk):
     # ---------------------------------------------------------------- title bar
     def _build_titlebar(self, bar):
         """App-styled title bar: drag to move, double-click to maximize, KR/JP, minimize / maximize / close."""
-        left = tk.Frame(bar, bg=BG)
-        left.pack(side="left", fill="both", expand=True)
-        tk.Label(left, text=f"FAREHUNT  {VERSION}", font=F(8, True), fg=FAINT, bg=BG).pack(side="left", padx=px(16))
-        for wdg in (bar, left) + tuple(left.winfo_children()):
-            wdg.bind("<ButtonPress-1>", self._drag_start)
-            wdg.bind("<B1-Motion>", self._drag_move)
-            wdg.bind("<Double-Button-1>", lambda _e: self.toggle_max())
         right = tk.Frame(bar, bg=BG)
         right.pack(side="right", fill="y")
         if self.frameless:
@@ -2032,6 +2047,13 @@ class App(ctk.CTk):
             self._winbtn(right, "max", self.toggle_max, CARD_HI, "최대화").pack(side="right", fill="y")
             self._winbtn(right, "min", self.minimize, CARD_HI, "최소화").pack(side="right", fill="y")
         self._lang_toggle(right).pack(side="right", padx=px((0, 14)), pady=px(7))
+        left = tk.Frame(bar, bg=BG)
+        left.pack(side="left", fill="both", expand=True)
+        tk.Label(left, text=f"FAREHUNT  {VERSION}", font=F(8, True), fg=FAINT, bg=BG).pack(side="left", padx=px(16))
+        for wdg in (bar, left) + tuple(left.winfo_children()):
+            wdg.bind("<ButtonPress-1>", self._drag_start)
+            wdg.bind("<B1-Motion>", self._drag_move)
+            wdg.bind("<Double-Button-1>", lambda _e: self.toggle_max())
 
     def _fx_tick(self):
         self._load_fx()
