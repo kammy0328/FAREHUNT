@@ -352,9 +352,7 @@ class Engine:
         buttons = [[("🛒 예약하기", best.url or lk["스카이스캐너"])]]
         if combo:
             buttons = [[("🛒 가는 편 예약", combo.get("out_url") or lk["스카이스캐너"]),
-                        ("🛒 오는 편 예약", combo.get("back_url") or lk["스카이스캐너"])],
-                       [("왕복으로 검색", lk["스카이스캐너"])]]
-        buttons.append([("네이버", lk["네이버"]), ("스카이스캐너", lk["스카이스캐너"]), ("구글", lk["구글"])])
+                        ("🛒 오는 편 예약", combo.get("back_url") or lk["스카이스캐너"])]]
 
         self.db.add_alert(w["id"], key, verdict.tier, best.price, title, text, best.url)
         self.on_event("alert", {"watch_id": w["id"], "tier": verdict.tier, "title": title, "url": best.url})

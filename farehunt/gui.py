@@ -871,8 +871,6 @@ class WatchesPage(ctk.CTkFrame):
         self._legs(parent, ex.get("legs"))
         bar = row(parent, pady=px((8, 0)))
         Button(bar, "예약하기", lambda u=r["url"] or links_["스카이스캐너"]: webbrowser.open(u), primary=True).pack(side="left")
-        for nm in ("네이버", "스카이스캐너", "구글"):
-            Link(bar, nm, lambda u=links_[nm]: webbrowser.open(u)).pack(side="left", padx=px((14, 0)))
         alts = [a for a in d.get("alts") or [] if a.get("price") != r["price"] or a.get("url") != r["url"]]
         if alts:
             k = f"{w['id']}|{r['key']}"
@@ -926,7 +924,6 @@ class WatchesPage(ctk.CTkFrame):
             bar = row(parent, pady=px((8, 0)))
             Button(bar, "가는 편 예약", lambda: webbrowser.open(d.get("out_url") or links_["네이버"]), primary=True).pack(side="left")
             Button(bar, "오는 편 예약", lambda: webbrowser.open(d.get("back_url") or links_["네이버"]), primary=True).pack(side="left", padx=px((8, 0)))
-            Link(bar, "왕복으로 검색", lambda: webbrowser.open(links_["스카이스캐너"])).pack(side="left", padx=px((14, 0)))
             return
         d = self._detail(cal)
         cap = row(parent)
@@ -950,9 +947,6 @@ class WatchesPage(ctk.CTkFrame):
                     row=i, column=3, sticky="w")
         T(parent, "네이버를 켜 두면 다음 확인부터 시간대·직항·수하물 조건을 적용한 편도 가격으로 바뀌어요.", 9, FAINT).pack(
             anchor="w", pady=px((6, 0)))
-        bar = row(parent, pady=px((8, 0)))
-        Button(bar, "왕복으로 검색", lambda: webbrowser.open(links_["스카이스캐너"]), primary=True).pack(side="left")
-        Link(bar, "네이버", lambda: webbrowser.open(links_["네이버"])).pack(side="left", padx=px((14, 0)))
 
     def _card(self, w):
         db = self.app.db
