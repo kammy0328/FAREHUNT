@@ -5,6 +5,7 @@ import requests
 
 from ..config import airports_for
 from .base import Offer, SourceError, make_leg
+from ..airlines import parse_legroom
 
 ENDPOINT = "https://serpapi.com/search.json"
 
@@ -33,6 +34,17 @@ def build_params(api_key, origin, dest, depart, ret, adults=1, nonstop=False,
     if ret and return_hours:
         p["return_times"] = f"{int(return_hours[0])},{int(return_hours[1])}"
     return p
+
+
+def _legroom(seg: dict):
+    v = parse_legroom(seg.get("legroom", ""))
+    if v is None:
+        for ext in seg.get("extensions") or []:
+            if "legroom" in ext.lower() or "좌석 간격" in ext or "레그룸" in ext:
+                v = parse_legroom(ext)
+                if v:
+                    break
+    return v
 
 
 def parse(data: dict, depart: str, ret: str) -> tuple[list[Offer], dict]:
@@ -65,6 +77,8 @@ def parse(data: dict, depart: str, ret: str) -> tuple[list[Offer], dict]:
                 arr=(last.get("arrival_airport") or {}).get("time", ""),
                 dur_min=it.get("total_duration"), stops=max(len(legs) - 1, 0),
                 via=[(l.get("id") or "") for l in it.get("layovers") or []],
+                legroom_in=_legroom(first),
+                aircraft=first.get("airplane", ""),
             )
             offers.append(Offer(
                 source="google",
@@ -75,7 +89,7 @@ def parse(data: dict, depart: str, ret: str) -> tuple[list[Offer], dict]:
                 depart_time=(first.get("departure_airport") or {}).get("time", ""),
                 stops=max(len(legs) - 1, 0),
                 url=url,
-                agent="Google 항공편",
+                agent="구글 항공편",
                 extra={"leg_airlines": [airlines[0]] * (2 if ret else 1) if airlines else [],
                        "legs": [leg], "departure_token": it.get("departure_token")},
             ))

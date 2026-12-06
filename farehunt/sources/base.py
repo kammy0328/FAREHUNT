@@ -62,7 +62,8 @@ def norm_time(t: str) -> str:
     return (t or "").replace("T", " ")[:16]
 
 
-def make_leg(airline="", flight="", frm="", to="", dep="", arr="", dur_min=None, stops=0, via=None) -> dict:
+def make_leg(airline="", flight="", frm="", to="", dep="", arr="", dur_min=None, stops=0, via=None,
+             legroom_in=None, aircraft="") -> dict:
     return {"airline": airline or "", "flight": flight or "", "from": frm or "", "to": to or "",
             "dep": norm_time(dep), "arr": norm_time(arr), "dur_min": dur_min, "stops": stops or 0,
-            "via": via or []}
+            "via": via or [], "legroom_in": legroom_in, "aircraft": aircraft or ""}

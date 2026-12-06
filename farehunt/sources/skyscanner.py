@@ -8,6 +8,7 @@ from __future__ import annotations
 import requests
 
 from .base import Offer, SourceError, make_leg
+from ..airlines import iata as airline_iata
 
 API = "https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
 
@@ -81,7 +82,19 @@ def parse_flights(items, depart, ret) -> list[Offer]:
             cs = leg.get("carriers") or []
             name = ", ".join(c.get("name", "") for c in cs if c.get("name"))
             leg_airlines.append((cs[0] or {}).get("name", "") if cs else "")
+            flights = []
+            for seg in leg.get("segments") or []:
+                num = str(seg.get("flightNumber") or "")
+                mc = seg.get("marketingCarrier") or {}
+                code = str(mc.get("code") or "")
+                if code and num.startswith(code) and len(num) > len(code):
+                    num = num[len(code):]          # Skyscanner prefixes its own carrier id
+                num = num.lstrip("0") or num
+                des = airline_iata(mc.get("name", "")) or (code if len(code) == 2 and code.isalnum() and not code.isdigit() else "")
+                if num and des:
+                    flights.append(f"{des} {num}")
             legs.append(make_leg(
+                flight=", ".join(flights),
                 airline=name,
                 frm=(leg.get("origin") or {}).get("code", ""),
                 to=(leg.get("destination") or {}).get("code", ""),

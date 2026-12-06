@@ -9,20 +9,25 @@ import requests
 
 
 def telegram_send(token: str, chat_id: str, text_html: str, url: str | None = None,
-                  button: str = "예약 페이지 열기") -> None:
+                  button: str = "예약 페이지 열기", buttons: list | None = None) -> None:
+    """buttons: rows of (label, url) for several link buttons; otherwise one button for url."""
     if not token or not chat_id:
         return
     payload = {"chat_id": chat_id, "text": text_html, "parse_mode": "HTML",
                "disable_web_page_preview": True}
-    if url:
-        payload["reply_markup"] = {"inline_keyboard": [[{"text": button, "url": url}]]}
+    rows = [[{"text": t, "url": u} for t, u in row if u] for row in (buttons or [])]
+    rows = [r for r in rows if r]
+    if not rows and url:
+        rows = [[{"text": button, "url": url}]]
+    if rows:
+        payload["reply_markup"] = {"inline_keyboard": rows}
     r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=20)
     data = r.json()
     if not data.get("ok"):
         # retry without the button (some redirect URLs are rejected by Telegram)
-        if url:
+        if rows:
             payload.pop("reply_markup", None)
-            payload["text"] = text_html + f"\n\n{html.escape(url)}"
+            payload["text"] = text_html + "\n\n" + "\n".join(html.escape(b["url"]) for r in rows for b in r[:1])
             r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=20)
             data = r.json()
         if not data.get("ok"):

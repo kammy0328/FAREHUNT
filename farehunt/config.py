@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 
 def app_dir() -> Path:
@@ -85,7 +85,7 @@ def default_watches() -> list[dict]:
             flex_days_ahead=90, flex_trip_min=3, flex_trip_max=6,
             deal_pct=20, mega_pct=35, interval_hours=24,
             outbound_hours=[9, 16], return_hours=[17, 1],
-            sources={"google": False, "skyscanner": True, "naver": True},
+            sources={"google": True, "skyscanner": True, "naver": True},
             note="앞으로 90일 출발 왕복을 매일 훑어서 평소보다 크게 싼 날짜가 나오면 알림",
         ),
         new_watch(
@@ -211,6 +211,11 @@ class Settings:
                     if w.get("return_hours") == [17, 23]:
                         w["return_hours"] = [17, 1]
                 self.data["migrated_return_past_midnight"] = True
+            if not self.data.get("migrated_flex_google"):  # v1.4: Google also checks flex deals (only on deals)
+                for w in self.data["watches"]:
+                    if w.get("mode") == "flex":
+                        w.setdefault("sources", {})["google"] = True
+                self.data["migrated_flex_google"] = True
             if not self.data.get("bag_fees"):
                 from .baggage import DEFAULT_BAG_FEES
                 self.data["bag_fees"] = copy.deepcopy(DEFAULT_BAG_FEES)

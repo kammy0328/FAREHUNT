@@ -362,9 +362,11 @@ def test_alert_shows_leg_times(env):
     fake.google_return = lambda w, o: back
     eng.check_watch(w)
     msg = sent[-1][2]
-    assert "✈️ 가는 편 · 피치항공 MM 737" in msg and "<b>10:20</b> KIX → <b>12:20</b> GMP · 직항 · 2시간" in msg
-    assert "🛬 오는 편 · 제주항공 7C 1302" in msg and "<b>23:30</b> ICN → <b>01:15</b>(+1) KIX" in msg
+    assert "가는 편</b> · <b>MM 737</b> 피치항공" in msg and "<b>10:20</b> KIX → <b>12:20</b> GMP" in msg
+    assert "직항 · 2시간 · 좌석 간격 좁음 (28~29인치, 항공사 기준)" in msg
+    assert "오는 편</b> · <b>7C 1302</b> 제주항공" in msg and "<b>23:30</b> ICN → <b>01:15</b>(+1) KIX" in msg
     assert "330,000원" in msg   # 250,000 + Peach 40,000 + Jeju 40,000 after the real return airline is known
+    assert "수하물 <b>추가해서 계산</b>" in msg
 
 
 def test_flex_watch_is_seoul_to_osaka(tmp_path):
@@ -481,3 +483,28 @@ def test_next_day_search_uses_naver_when_on(env):
                   sources={"google": False, "skyscanner": True, "naver": True})
     eng.check_watch(w)
     assert nav == [ret, nxt] and [c for c in fake.calls if c[0] == "sky"] == [("sky", dep, ret)]
+
+
+def test_flight_numbers_and_pitch():
+    from farehunt import airlines
+    from farehunt.engine import Engine
+    from farehunt.sources.base import make_leg
+    from farehunt.sources import skyscanner, google
+    items = [{"type": "itinerary", "price": 1, "legs": [{"origin": {"code": "KIX"}, "destination": {"code": "ICN"},
+              "departure": "2027-02-07T07:40:00", "arrival": "2027-02-07T09:45:00", "carriers": [{"name": "피치항공"}],
+              "segments": [{"flightNumber": "03701", "marketingCarrier": {"code": "03", "name": "피치항공"}}]}]}]
+    leg = skyscanner.parse_flights(items, "2027-02-07", "")[0].extra["legs"][0]
+    assert leg["flight"] == "MM 701"
+    data = {"best_flights": [{"price": 1, "flights": [{"airline": "대한항공", "flight_number": "KE 730", "legroom": "33 in",
+            "airplane": "Boeing 737", "departure_airport": {"id": "KIX", "time": "2027-02-07 10:30"},
+            "arrival_airport": {"id": "ICN", "time": "2027-02-07 12:35"}}]}]}
+    g = google.parse(data, "2027-02-07", "")[0][0].extra["legs"][0]
+    assert g["legroom_in"] == 33 and airlines.pitch_text(g) == "좌석 간격 넓음 (33인치·84cm)"
+    assert airlines.classify(29) == "좁음" and airlines.classify(31) == "평균" and airlines.classify(31.9) == "넓음" and airlines.parse_legroom("79 cm") == 31.1
+    # Naver has no flight numbers: filled from another source's identical flight
+    nav = Offer("naver", 1, "2027-02-07", "", extra={"legs": [make_leg("피치항공", "", "KIX", "ICN", "2027-02-07 07:40", "2027-02-07 09:45")]})
+    sky = Offer("skyscanner", 2, "2027-02-07", "", extra={"legs": [dict(leg)]})
+    Engine._enrich([nav, sky])
+    assert nav.extra["legs"][0]["flight"] == "MM 701"
+    alts = Engine.alternatives([nav, sky])
+    assert len(alts) == 1 and alts[0]["price"] == 1     # same flight -> listed once, cheapest
