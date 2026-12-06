@@ -20,25 +20,31 @@ from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERS
 from .db import DB
 from .engine import Engine, fmt
 from .links import all_links
-from . import airlines, places
+from . import airlines, anim, places
 from .pickers import DateRangePicker, PlacePicker
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
 
-BG = "#0d0f13"
-PANEL = "#14171d"
-CARD = "#1a1e26"
-CARD_HI = "#222733"
-LINE = "#2a303c"
-TEXT = "#e8eaef"
-MUTED = "#a3abb9"
+# Palette: quiet neutrals, one accent used sparingly, status colors as tinted text
+BG = "#0b0c0f"
+PANEL = "#15171c"       # page panels / inputs
+CARD = "#15171c"        # card surface
+CARD_HI = "#1d2027"     # hover / elevated
+LINE = "#262a32"        # hairlines, borders
+TEXT = "#eceef2"
+MUTED = "#9aa1ad"       # secondary text
+FAINT = "#6b7280"       # tertiary text
 ACCENT = "#ff6a3d"
-ACCENT_HI = "#ff8559"
-GOOD = "#3ecf8e"
-WARN = "#f5b041"
-BAD = "#ef5350"
-TIER_COLOR = {"mega": ACCENT, "deal": GOOD, "sale": "#5aa9ff"}
-TIER_NAME = {"mega": "역대급", "deal": "특가", "sale": "공지"}
+ACCENT_HI = "#ff8257"
+GOOD = "#34d399"
+GOOD_BG = "#10291f"
+WARN = "#fbbf24"
+WARN_BG = "#2b230e"
+BAD = "#f87171"
+BAD_BG = "#2d1517"
+TIER_COLOR = {"mega": (ACCENT, "#33180f"), "deal": (GOOD, GOOD_BG), "sale": ("#7aa2f7", "#16203a"),
+              "fault": (BAD, BAD_BG)}
+TIER_NAME = {"mega": "역대급", "deal": "특가", "sale": "공지", "fault": "문제"}
 
 
 def resource(rel: str) -> str:
@@ -145,22 +151,24 @@ def leg_text(leg: dict) -> str:
 class Btn(ctk.CTkButton):
     def __init__(self, master, text, command=None, kind="ghost", width=90, **kw):
         styles = {
-            "primary": dict(fg_color=ACCENT, hover_color=ACCENT_HI, text_color="#fff"),
-            "ghost": dict(fg_color=CARD_HI, hover_color=LINE, text_color=TEXT),
-            "danger": dict(fg_color="transparent", hover_color="#3a1f22", text_color=BAD),
+            "primary": dict(fg_color=ACCENT, hover_color=ACCENT_HI, text_color="#fff", border_width=0),
+            "ghost": dict(fg_color="transparent", hover_color=CARD_HI, text_color=TEXT, border_width=1,
+                          border_color=LINE),
+            "danger": dict(fg_color="transparent", hover_color=BAD_BG, text_color=BAD, border_width=0),
         }
-        super().__init__(master, text=text, command=command, width=width, height=32, corner_radius=8,
+        super().__init__(master, text=text, command=command, width=width, height=34, corner_radius=8,
                          font=font(12, "bold"), **styles[kind], **kw)
 
 
 class SmallBtn(ctk.CTkButton):
     def __init__(self, master, text, command=None, kind="ghost"):
         styles = {
-            "primary": dict(fg_color=ACCENT, hover_color=ACCENT_HI, text_color="#fff"),
-            "ghost": dict(fg_color=CARD_HI, hover_color=LINE, text_color=TEXT),
-            "danger": dict(fg_color="transparent", hover_color="#3a1f22", text_color=BAD),
+            "primary": dict(fg_color=ACCENT, hover_color=ACCENT_HI, text_color="#fff", border_width=0),
+            "ghost": dict(fg_color="transparent", hover_color=CARD_HI, text_color=TEXT, border_width=1,
+                          border_color=LINE),
+            "danger": dict(fg_color="transparent", hover_color=BAD_BG, text_color=BAD, border_width=0),
         }
-        super().__init__(master, text=text, command=command, height=26, corner_radius=7,
+        super().__init__(master, text=text, command=command, height=28, corner_radius=7,
                          width=max(44, 12 * len(text) + 14), font=font(11, "bold"), **styles[kind])
 
 
@@ -179,14 +187,15 @@ def entry(master, value="", width=200, placeholder="", show=None):
 # ====================================================================== watch editor
 class WatchEditor(ctk.CTkToplevel):
     HOURS = ["상관없음"] + [f"{h}시" for h in range(24)]
-    PRESETS = [("상관없음", None), ("오전 6~12시", [6, 12]), ("낮 9~16시", [9, 16]),
-               ("오후 12~18시", [12, 18]), ("저녁 17~23시", [17, 23])]
+    PRESETS = [("상관없음", None), ("오전 6-12", [6, 12]), ("낮 9-16", [9, 16]),
+               ("오후 12-18", [12, 18]), ("저녁 17-23", [17, 23])]
     INTERVALS = ["3", "6", "8", "12", "24", "48"]
 
     def __init__(self, app, watch: dict):
         super().__init__(app)
         self.app, self.w = app, dict(watch)
         self.title("감시 편집" if any(x["id"] == watch["id"] for x in app.s.watches()) else "감시 추가")
+        anim.fade_in(self)
         self.geometry("680x860")
         self.minsize(640, 600)
         self.configure(fg_color=BG)
@@ -289,13 +298,13 @@ class WatchEditor(ctk.CTkToplevel):
             b.pack(side="left")
             pf = ctk.CTkFrame(s, fg_color="transparent")
             pf.pack(fill="x", padx=(90, 0), pady=(0, 6))
-            presets = self.PRESETS + ([("저녁~새벽 1시", [17, 1])] if key == "return_hours" else [])
-            for name, val in presets:
+            presets = self.PRESETS + ([("저녁~새벽 17-01", [17, 1])] if key == "return_hours" else [])
+            for i, (name, val) in enumerate(presets):
                 SmallBtn(pf, name, lambda a=a, b=b, v=val: (a.set(f"{v[0]}시" if v else "상관없음"),
                                                           b.set(f"{v[1]}시" if v else "상관없음"),
-                                                          self._update_cost())).pack(side="left", padx=2)
+                                                          self._update_cost())).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
             self.time_rows[key] = (a, b)
-        self.l_wrap = label(s, "", 11, MUTED, wraplength=560, justify="left")
+        self.l_wrap = label(s, "", 11, MUTED, wraplength=500, justify="left", anchor="w")
         self.l_wrap.pack(anchor="w", padx=(90, 0))
         f = ctk.CTkFrame(s, fg_color="transparent")
         f.pack(fill="x", pady=(6, 0))
@@ -555,6 +564,7 @@ class ChartWindow(ctk.CTkToplevel):
         from PIL import Image
         from . import chart
         self.title(f"가격 추이 · {w['name']}")
+        anim.fade_in(self)
         self.configure(fg_color=BG)
         self.transient(app)
         img = chart.render(chart.watch_series(app.db, w), w["name"], chart.subtitle(w))
@@ -573,7 +583,8 @@ class ChartWindow(ctk.CTkToplevel):
 # ---------------------------------------------------------------- light-weight widgets for the cards
 # Plain tk widgets (not canvas-drawn CTk ones) keep resizing and refreshing fast.
 FAM = "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR"
-PITCH_COLOR = {"좁음": "#ff8a7a", "평균": "#c3c9d4", "넓음": "#5fe0a5"}
+PITCH_COLOR = {"좁음": BAD, "평균": MUTED, "넓음": GOOD}
+SRC_NAME = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
 
 
 def T(parent, text, size=10, color=TEXT, bold=False, bg=CARD, **kw):
@@ -581,18 +592,28 @@ def T(parent, text, size=10, color=TEXT, bold=False, bg=CARD, **kw):
                     anchor="w", justify="left", **kw)
 
 
-def Chip(parent, text, fg="#fff", bg=GOOD, size=9):
-    return tk.Label(parent, text=f" {text} ", font=(FAM, size, "bold"), fg=fg, bg=bg, padx=3, pady=1)
+def Tag(parent, text, fg, bg, size=9):
+    """Quiet tinted tag (colored text on a dark tint)."""
+    return tk.Label(parent, text=text, font=(FAM, size, "bold"), fg=fg, bg=bg, padx=7, pady=1)
 
 
-def LinkBtn(parent, text, command, kind="ghost", size=9):
-    colors = {"primary": (ACCENT, ACCENT_HI, "#ffffff"), "ghost": (CARD_HI, LINE, TEXT),
-              "danger": (CARD, "#3a1f22", BAD), "soft": ("#2b2f3a", "#363c4a", TEXT)}
-    bg, hover, fg = colors[kind]
-    b = tk.Label(parent, text=text, font=(FAM, size, "bold"), fg=fg, bg=bg, padx=10, pady=4, cursor="hand2")
+def Link(parent, text, command, color=MUTED, hover=TEXT, size=9, bold=False, bg=CARD):
+    b = tk.Label(parent, text=text, font=(FAM, size, "bold" if bold else "normal"), fg=color, bg=bg, cursor="hand2")
     b.bind("<Button-1>", lambda _e: command())
-    b.bind("<Enter>", lambda _e: b.configure(bg=hover))
-    b.bind("<Leave>", lambda _e: b.configure(bg=bg))
+    anim.hover(b, "fg", color, hover)
+    return b
+
+
+def Button(parent, text, command, primary=False, size=9, bg=CARD):
+    if primary:
+        b = tk.Label(parent, text=text, font=(FAM, size, "bold"), fg="#ffffff", bg=ACCENT, padx=14, pady=5,
+                     cursor="hand2")
+        anim.hover(b, "bg", ACCENT, ACCENT_HI)
+    else:
+        b = tk.Label(parent, text=text, font=(FAM, size, "bold"), fg=TEXT, bg=bg, padx=12, pady=4, cursor="hand2",
+                     highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
+        anim.hover(b, "bg", bg, CARD_HI)
+    b.bind("<Button-1>", lambda _e: command())
     return b
 
 
@@ -602,13 +623,32 @@ def row(parent, bg=CARD, **pack):
     return f
 
 
-def bag_chip(parent, extra, include_bag, bg):
+def hairline(parent, pady=10):
+    tk.Frame(parent, bg=LINE, height=1).pack(fill="x", pady=pady)
+
+
+def bag_tag(parent, extra, include_bag, bg=CARD):
     if not include_bag or "bag" not in (extra or {}):
-        return Chip(parent, "수하물 별도", fg=TEXT, bg="#3a3f4b")
+        return Tag(parent, "수하물 별도", MUTED, CARD_HI)
     if not extra.get("bag"):
-        return Chip(parent, "위탁수하물 포함 운임", fg="#0d0f13", bg=GOOD)
+        return Tag(parent, "수하물 포함 운임", GOOD, GOOD_BG)
     est = " 추정" if not extra.get("bag_known", True) else ""
-    return Chip(parent, f"위탁수하물 +{extra['bag']:,.0f}원{est} 더한 가격", fg="#0d0f13", bg=WARN)
+    return Tag(parent, f"수하물 +{extra['bag']:,.0f}원{est} 포함", WARN, WARN_BG)
+
+
+def pitch_short(leg):
+    p = airlines.pitch(leg)
+    if not p:
+        return None, None
+    if p["source"] == "google":
+        return f"좌석 {p['label']} {p['inches']:.0f}″", PITCH_COLOR[p["label"]]
+    return f"좌석 {p['label']} {p['range'][0]}~{p['range'][1]}″ (항공사 기준)", PITCH_COLOR[p["label"]]
+
+
+def seller_txt(source, agent):
+    nm = SRC_NAME.get(source, source or "")
+    agent = agent or ""
+    return agent if nm and nm in agent else " · ".join(x for x in [nm, agent] if x)
 
 
 class WatchesPage(ctk.CTkFrame):
@@ -618,19 +658,20 @@ class WatchesPage(ctk.CTkFrame):
         super().__init__(app.main, fg_color=BG)
         self.app = app
         self.expanded: set[str] = set()
+        self.shown: dict[str, float] = {}
         self.narrow = None
+        self.wrap = 900
         self._imgs = []
         head = ctk.CTkFrame(self, fg_color="transparent")
-        head.pack(fill="x", padx=28, pady=(24, 4))
-        label(head, "감시 목록", 22, weight="bold").pack(side="left")
+        head.pack(fill="x", padx=32, pady=(28, 2))
+        label(head, "감시 목록", 20, weight="bold").pack(side="left")
         Btn(head, "+ 감시 추가", self.add, "primary", width=110).pack(side="right")
-        Btn(head, "전체 지금 확인", self.check_all, width=120).pack(side="right", padx=8)
-        self.l_usage = label(self, "", 12, MUTED)
-        self.l_usage.pack(anchor="w", padx=28)
+        Btn(head, "전체 확인", self.check_all, width=96).pack(side="right", padx=8)
+        self.l_usage = label(self, "", 11, FAINT)
+        self.l_usage.pack(anchor="w", padx=32)
         self.list = ctk.CTkScrollableFrame(self, fg_color=BG)
-        self.list.pack(fill="both", expand=True, padx=18, pady=10)
+        self.list.pack(fill="both", expand=True, padx=20, pady=(12, 8))
         self._resize_job = None
-        self.wrap = 900
         self.bind("<Configure>", self._on_resize)
 
     # ---------------------------------------------------------------- layout
@@ -641,8 +682,8 @@ class WatchesPage(ctk.CTkFrame):
 
     def _apply_width(self, width):
         narrow = width < self.NARROW
-        wrap = max(width - 150, 400)
-        if narrow != self.narrow or abs(wrap - getattr(self, "wrap", 0)) > 80:
+        wrap = max(width - 160, 400)
+        if narrow != self.narrow or abs(wrap - self.wrap) > 80:
             self.narrow, self.wrap = narrow, wrap
             self.refresh()
 
@@ -663,11 +704,12 @@ class WatchesPage(ctk.CTkFrame):
         ws = self.app.s.watches()
         tot_g = sum(estimate_monthly(w)["google"] for w in ws if w["enabled"])
         tot_a = sum(estimate_monthly(w)["apify_usd"] for w in ws if w["enabled"])
+        over = tot_g > SERPAPI_FREE or tot_a > 5
         self.l_usage.configure(
-            text=f"켜진 감시 기준 예상 월 사용량 · 구글 {tot_g}회 (무료 {SERPAPI_FREE}) · Apify ${tot_a:.2f} (무료 $5)",
-            text_color=WARN if tot_g > SERPAPI_FREE or tot_a > 5 else MUTED)
+            text=f"감시 {sum(1 for w in ws if w['enabled'])}개 실행 중  ·  예상 월 사용량 구글 {tot_g}/{SERPAPI_FREE}회, Apify ${tot_a:.2f}/$5",
+            text_color=WARN if over else FAINT)
         if not ws:
-            label(self.list, "감시가 없어요. 오른쪽 위 '+ 감시 추가'를 눌러 주세요.", 13, MUTED).pack(pady=40)
+            label(self.list, "감시가 없어요. 오른쪽 위 '+ 감시 추가'로 시작하세요.", 13, MUTED).pack(pady=60)
         for w in ws:
             self._card(w)
         self.after(10, lambda: self.list._parent_canvas.yview_moveto(y))
@@ -689,127 +731,156 @@ class WatchesPage(ctk.CTkFrame):
         return out
 
     # ---------------------------------------------------------------- pieces
-    def _legs(self, parent, legs, bg):
+    def _legs(self, parent, legs):
+        g = tk.Frame(parent, bg=CARD)
+        g.pack(fill="x", pady=(10, 0))
         for i, leg in enumerate(legs or []):
-            f = row(parent, bg, padx=12, pady=(2, 0))
-            T(f, "가는 편" if i == 0 else "오는 편", 9, MUTED, bg=bg, width=6).pack(side="left")
-            T(f, leg.get("flight") or "편명 미확인", 10, TEXT if leg.get("flight") else MUTED, True, bg=bg).pack(side="left")
-            T(f, f"  {leg.get('airline', '')}", 10, TEXT, bg=bg).pack(side="left")
+            r0 = 2 * i
+            T(g, "가는 편" if i == 0 else "오는 편", 9, FAINT).grid(row=r0, column=0, sticky="w", padx=(0, 14))
+            name = tk.Frame(g, bg=CARD)
+            name.grid(row=r0, column=1, sticky="w")
+            T(name, leg.get("flight") or "편명 미확인", 10, TEXT if leg.get("flight") else FAINT, True).pack(side="left")
+            T(name, f"  {leg.get('airline', '')}", 10, MUTED).pack(side="left")
             dep, arr = leg.get("dep", ""), leg.get("arr", "")
-            plus = "(+1)" if dep[:10] and arr[:10] and arr[:10] != dep[:10] else ""
-            T(f, f"   {date_txt(dep[:10])} {dep[11:16]} {leg.get('from', '')} → {arr[11:16]}{plus} {leg.get('to', '')}",
-              10, TEXT, True, bg=bg).pack(side="left")
+            plus = " +1" if dep[:10] and arr[:10] and arr[:10] != dep[:10] else ""
+            T(g, f"{date_txt(dep[:10])}  {dep[11:16]} {leg.get('from', '')}  →  {arr[11:16]}{plus} {leg.get('to', '')}",
+              10, TEXT, True).grid(row=r0, column=2, sticky="w", padx=(18, 0))
+            info = tk.Frame(g, bg=CARD)
+            info.grid(row=r0 + 1, column=1, columnspan=2, sticky="w", pady=(1, 6))
             stops = "직항" if not leg.get("stops") else f"{leg['stops']}회 경유"
             m = leg.get("dur_min")
             dur = f" · {int(m) // 60}시간 {int(m) % 60:02d}분" if m else ""
-            f = row(parent, bg, padx=12, pady=(0, 2))
-            T(f, "", 9, MUTED, bg=bg, width=6).pack(side="left")
-            T(f, f"{stops}{dur}", 9, MUTED, bg=bg).pack(side="left")
-            p = airlines.pitch(leg)
-            if p:
-                txt = f"좌석 간격 {p['label']} · {p['inches']:.0f}인치 ({p['inches'] * 2.54:.0f}cm)" if p["source"] == "google" else \
-                    f"좌석 간격 {p['label']} · {p['range'][0]}~{p['range'][1]}인치 (항공사 기준)"
-                Chip(f, txt, fg="#0d0f13", bg=PITCH_COLOR[p["label"]], size=8).pack(side="left", padx=(8, 0))
+            T(info, f"{stops}{dur}", 9, FAINT).pack(side="left")
+            ptxt, pcol = pitch_short(leg)
+            if ptxt:
+                T(info, "   ·   ", 9, FAINT).pack(side="left")
+                T(info, ptxt, 9, pcol, True).pack(side="left")
 
-    def _alts(self, parent, w, alts, bg):
-        names = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
-        box = row(parent, bg, padx=10, pady=(6, 0))
+    def _alts(self, parent, w, alts):
+        g = tk.Frame(parent, bg=CARD)
+        g.pack(fill="x", pady=(10, 0))
+        for c, h in enumerate(["가격", "가는 편", "오는 편", "좌석", "수하물", ""]):
+            T(g, h, 8, FAINT).grid(row=0, column=c, sticky="w", padx=(0, 12), pady=(0, 4))
+        r = 1
         for a in alts:
-            r = tk.Frame(box, bg="#1f232c")
-            r.pack(fill="x", pady=2)
-            top = row(r, "#1f232c", padx=8, pady=(5, 0))
-            T(top, fmt(a["price"]), 11, TEXT, True, bg="#1f232c").pack(side="left")
-            nm = names.get(a['source'], a['source'])
-            T(top, f"   {a['agent'] if a.get('agent') and nm in a['agent'] else nm + (' · ' + a['agent'] if a.get('agent') else '')}",
-              9, MUTED, bg="#1f232c").pack(side="left")
-            bag_chip(top, a, w.get("include_bag"), "#1f232c").pack(side="left", padx=8)
-            if a.get("url"):
-                LinkBtn(top, "예약하기", lambda u=a["url"]: webbrowser.open(u), "primary", 8).pack(side="right")
-            self._legs(r, a.get("legs"), "#1f232c")
-            tk.Frame(r, bg="#1f232c", height=5).pack()
+            legs = a.get("legs") or []
 
-    def _offer_block(self, parent, w, r, d, kind_badge, badge_bg, links_):
-        """Round-trip (or one-way) price block with legs, bag, seat pitch, buttons and other flights."""
-        names = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
+            def leg_cell(l):
+                if not l:
+                    return "-"
+                return f"{l.get('flight') or l.get('airline', '')}  {l.get('dep', '')[11:16]}"
+            T(g, fmt(a["price"]), 10, TEXT, True).grid(row=r, column=0, sticky="w", padx=(0, 12), pady=(3, 0))
+            T(g, leg_cell(legs[0] if legs else None), 9, TEXT).grid(row=r, column=1, sticky="w", padx=(0, 12), pady=(3, 0))
+            T(g, leg_cell(legs[1] if len(legs) > 1 else None), 9, TEXT).grid(row=r, column=2, sticky="w", padx=(0, 12), pady=(3, 0))
+            p = airlines.pitch(legs[0]) if legs else {}
+            T(g, (p.get("label", "-") + ("" if p.get("source") == "google" else "*")) if p else "-", 9,
+              PITCH_COLOR.get(p.get("label"), FAINT) if p else FAINT, True).grid(row=r, column=3, sticky="w", padx=(0, 12), pady=(3, 0))
+            if not w.get("include_bag") or a.get("bag") is None:
+                bt, bc = "별도", FAINT
+            elif not a.get("bag"):
+                bt, bc = "포함", GOOD
+            else:
+                bt, bc = f"+{a['bag']:,.0f}", WARN
+            T(g, bt, 9, bc, True).grid(row=r, column=4, sticky="w", padx=(0, 12), pady=(3, 0))
+            if a.get("url"):
+                Link(g, "예약하기 ›", lambda u=a["url"]: webbrowser.open(u), ACCENT, ACCENT_HI, 9, True).grid(
+                    row=r, column=5, sticky="w", pady=(3, 0))
+            air = " / ".join(dict.fromkeys(l.get("airline", "") for l in legs if l.get("airline")))
+            T(g, f"{air}  ·  {seller_txt(a.get('source'), a.get('agent'))}", 8, FAINT).grid(
+                row=r + 1, column=0, columnspan=6, sticky="w", pady=(0, 3))
+            r += 2
+        T(parent, "좌석 * 항공사 기준 추정  ·  가는 편/오는 편은 편명과 출발 시각", 8, FAINT).pack(anchor="w", pady=(4, 0))
+
+    def _offer(self, parent, w, r, d, caption, links_):
         ex = d.get("extra") or {}
-        box = tk.Frame(parent, bg=PANEL)
-        box.pack(fill="x", pady=4)
-        top = row(box, PANEL, padx=12, pady=(10, 0))
-        Chip(top, kind_badge, bg=badge_bg).pack(side="left")
-        T(top, f"  {fmt(r['price'])}", 16, TEXT, True, bg=PANEL).pack(side="left")
-        T(top, f"   {date_txt(r['depart'], r['ret'])}", 11, TEXT, bg=PANEL).pack(side="left")
-        bag_chip(top, ex, w.get("include_bag"), PANEL).pack(side="left", padx=10)
-        sub = row(box, PANEL, padx=12, pady=(3, 2))
-        src_name, agent = names.get(d.get("source"), ""), d.get("agent", "") or ""
-        seller = agent if src_name and src_name in agent else " · ".join(x for x in [src_name, agent] if x)
-        bagtxt = ""
+        cap = row(parent)
+        T(cap, caption, 9, FAINT, True).pack(side="left")
+        T(cap, f"   {seller_txt(d.get('source'), d.get('agent'))} 최저  ·  {ago(r['ts'])}", 9, FAINT).pack(side="left")
+        line = row(parent, pady=(4, 0))
+        price_l = T(line, fmt(r["price"]), 20, TEXT, True)
+        price_l.pack(side="left")
+        self._animate_price(price_l, f"{w['id']}|{r['key']}|offer", r["price"])
+        T(line, f"   {date_txt(r['depart'], r['ret'])}", 11, MUTED).pack(side="left", pady=(6, 0))
+        bag_tag(line, ex, w.get("include_bag")).pack(side="left", padx=(14, 0), pady=(6, 0))
         if "bag" in ex and ex.get("bag"):
-            bagtxt = f"운임 {ex['base']:,.0f}원 + 수하물 {ex['bag']:,.0f}원  ·  "
-        T(sub, f"{bagtxt}{seller} 최저  ·  {ago(r['ts'])}", 9, MUTED, bg=PANEL).pack(side="left")
-        self._legs(box, ex.get("legs"), PANEL)
-        bar = row(box, PANEL, padx=10, pady=(8, 10))
-        LinkBtn(bar, "예약하기", lambda u=r["url"] or links_["스카이스캐너"]: webbrowser.open(u), "primary", 10).pack(side="left")
+            T(parent, f"운임 {ex['base']:,.0f}원 + 위탁수하물 {ex['bag']:,.0f}원", 9, FAINT).pack(anchor="w")
+        self._legs(parent, ex.get("legs"))
+        bar = row(parent, pady=(8, 0))
+        Button(bar, "예약하기", lambda u=r["url"] or links_["스카이스캐너"]: webbrowser.open(u), primary=True).pack(side="left")
         for nm in ("네이버", "스카이스캐너", "구글"):
-            LinkBtn(bar, nm, lambda u=links_[nm]: webbrowser.open(u), "soft").pack(side="left", padx=(6, 0))
+            Link(bar, nm, lambda u=links_[nm]: webbrowser.open(u)).pack(side="left", padx=(14, 0))
         alts = [a for a in d.get("alts") or [] if a.get("price") != r["price"] or a.get("url") != r["url"]]
         if alts:
             k = f"{w['id']}|{r['key']}"
             open_ = k in self.expanded
-            LinkBtn(bar, f"다른 항공편 {len(alts)}개 {'▴' if open_ else '▾'}",
-                    lambda k=k: self._toggle_alts(k), "ghost").pack(side="right")
+            Link(bar, f"다른 항공편 {len(alts)}개  {'▴' if open_ else '▾'}", lambda k=k: self._toggle_alts(k),
+                 TEXT, ACCENT, 9, True).pack(side="right")
             if open_:
-                self._alts(box, w, alts, PANEL)
-                tk.Frame(box, bg=PANEL, height=8).pack()
+                self._alts(parent, w, alts)
+
+    def _animate_price(self, lbl, key, price, normal=TEXT):
+        """Roll the number and tint it green/red when the price changed since it was last shown."""
+        prev = self.shown.get(key)
+        self.shown[key] = price
+        if prev is None or abs(prev - price) < 1:
+            return
+        anim.count_to(lbl, prev, price, fmt)
+        anim.flash(lbl, "fg", GOOD if price < prev else BAD, normal, 1200)
 
     def _toggle_alts(self, k):
         self.expanded ^= {k}
         self.refresh()
 
-    def _combo_block(self, parent, w, cal, d, links_, big):
-        box = tk.Frame(parent, bg=PANEL)
-        box.pack(fill="x", pady=4)
-        top = row(box, PANEL, padx=12, pady=(10, 0))
-        Chip(top, "편도 조합 후보", bg="#5b6170").pack(side="left")
-        T(top, f"  {fmt(cal['price'])}", 15 if big else 13, TEXT, True, bg=PANEL).pack(side="left")
-        T(top, f"   {date_txt(cal['depart'], cal['ret'])}", 11, TEXT, bg=PANEL).pack(side="left")
-        for label_, date_, price, url in (("가는 편", cal["depart"], d.get("out"), d.get("out_url")),
-                                         ("오는 편", cal["ret"], d.get("back"), d.get("back_url"))):
-            f = row(box, PANEL, padx=12, pady=(5, 0))
-            T(f, label_, 10, MUTED, bg=PANEL, width=6).pack(side="left")
-            T(f, date_txt(date_), 10, TEXT, bg=PANEL, width=10).pack(side="left")
-            T(f, fmt(price), 12, TEXT, True, bg=PANEL, width=11).pack(side="left")
+    def _combo(self, parent, w, cal, d, links_, big):
+        cap = row(parent)
+        T(cap, "편도 조합 후보", 9, FAINT, True).pack(side="left")
+        T(cap, f"   편도 최저가 2장 합계 · 시간대·수하물 조건 전  ·  {ago(cal['ts'])}", 9, FAINT).pack(side="left")
+        line = row(parent, pady=(4, 0))
+        price_l = T(line, fmt(cal["price"]), 20 if big else 16, TEXT if big else MUTED, True)
+        price_l.pack(side="left")
+        self._animate_price(price_l, f"{w['id']}|{cal['key']}|combo", cal["price"], TEXT if big else MUTED)
+        T(line, f"   {date_txt(cal['depart'], cal['ret'])}", 11, MUTED).pack(side="left", pady=(4, 0))
+        g = tk.Frame(parent, bg=CARD)
+        g.pack(fill="x", pady=(8, 0))
+        for i, (lab, date_, price, url) in enumerate((("가는 편", cal["depart"], d.get("out"), d.get("out_url")),
+                                                      ("오는 편", cal["ret"], d.get("back"), d.get("back_url")))):
+            T(g, lab, 9, FAINT).grid(row=i, column=0, sticky="w", padx=(0, 14), pady=2)
+            T(g, date_txt(date_), 10, MUTED).grid(row=i, column=1, sticky="w", padx=(0, 18))
+            T(g, fmt(price), 12, TEXT, True).grid(row=i, column=2, sticky="e", padx=(0, 18))
             if url:
-                LinkBtn(f, f"{label_} 예약", lambda u=url: webbrowser.open(u), "soft", 8).pack(side="left", padx=6)
-        T(box, "편도 최저가 2장 합계  ·  시간대·수하물 조건 적용 전  ·  " + ago(cal["ts"]), 9, MUTED, bg=PANEL).pack(
-            anchor="w", padx=12, pady=(5, 0))
-        bar = row(box, PANEL, padx=10, pady=(8, 10))
-        LinkBtn(bar, "왕복으로 검색", lambda: webbrowser.open(links_["스카이스캐너"]), "primary" if big else "ghost", 10).pack(side="left")
-        LinkBtn(bar, "네이버", lambda: webbrowser.open(links_["네이버"]), "soft").pack(side="left", padx=6)
+                Link(g, f"{lab} 예약 ›", lambda u=url: webbrowser.open(u), ACCENT, ACCENT_HI, 9, True).grid(
+                    row=i, column=3, sticky="w")
+        bar = row(parent, pady=(10, 0))
+        Button(bar, "왕복으로 검색", lambda: webbrowser.open(links_["스카이스캐너"]), primary=big).pack(side="left")
+        Link(bar, "네이버", lambda: webbrowser.open(links_["네이버"])).pack(side="left", padx=(14, 0))
 
     def _card(self, w):
         db = self.app.db
         running = self.app.sched.running_id == w["id"]
         card = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=14, border_width=1,
                             border_color=ACCENT if running else LINE)
-        card.pack(fill="x", padx=10, pady=8)
+        card.pack(fill="x", padx=12, pady=8)
         inner = tk.Frame(card, bg=CARD)
-        inner.pack(fill="both", expand=True, padx=14, pady=12)
+        inner.pack(fill="both", expand=True, padx=22, pady=18)
 
         head = row(inner)
-        sw = ctk.CTkSwitch(head, text="", width=40, progress_color=ACCENT, command=lambda: self._toggle(w),
-                           bg_color=CARD)
+        sw = ctk.CTkSwitch(head, text="", width=36, switch_width=34, switch_height=18, progress_color=ACCENT,
+                           fg_color=LINE, command=lambda: self._toggle(w), bg_color=CARD)
         if w["enabled"]:
             sw.select()
         sw.pack(side="left")
-        T(head, w["name"], 13, TEXT if w["enabled"] else MUTED, True).pack(side="left")
+        T(head, w["name"], 13, TEXT if w["enabled"] else FAINT, True).pack(side="left")
         if running:
-            Chip(head, "확인 중", bg=ACCENT).pack(side="left", padx=8)
-        LinkBtn(head, "삭제", lambda: self._delete(w), "danger").pack(side="right")
-        LinkBtn(head, "편집", lambda: WatchEditor(self.app, w)).pack(side="right", padx=4)
-        LinkBtn(head, "지금 확인", lambda: self._run(w)).pack(side="right", padx=4)
+            dot = T(head, "   ●", 9, ACCENT, True)
+            dot.pack(side="left")
+            anim.pulse(dot, "fg", ACCENT, "#5a2a1c")
+            T(head, " 확인 중", 9, ACCENT, True).pack(side="left")
+        Link(head, "삭제", lambda: self._delete(w), FAINT, BAD).pack(side="right")
+        Link(head, "편집", lambda: WatchEditor(self.app, w), MUTED, TEXT).pack(side="right", padx=14)
+        Button(head, "지금 확인", lambda: self._run(w)).pack(side="right", padx=(0, 2))
 
-        cond = [f"{w['origin']} → {w['destination']} 왕복", "상시 감시" if w["mode"] == "flex" else "날짜 지정",
-                f"{w['interval_hours']:g}시간마다"]
+        cond = [f"{places.describe(w['origin'])} → {places.describe(w['destination'])}",
+                "상시 감시" if w["mode"] == "flex" else "날짜 지정", f"{w['interval_hours']:g}시간마다"]
         if w.get("outbound_hours"):
             cond.append(f"가는 편 {w['outbound_hours'][0]}~{w['outbound_hours'][1]}시")
         if w.get("return_hours"):
@@ -817,59 +888,65 @@ class WatchesPage(ctk.CTkFrame):
             cond.append(f"오는 편 {a}~{'다음날 ' if int(a) > int(b) else ''}{b}시")
         cond.append("수하물 포함 비교" if w.get("include_bag") else "수하물 제외")
         on = [n for k, n in (("skyscanner", "스카이스캐너"), ("google", "구글"), ("naver", "네이버")) if w.get("sources", {}).get(k)]
-        cond.append("조회: " + "·".join(on))
-        T(inner, "   ·   ".join(cond), 9, MUTED, wraplength=self.wrap).pack(anchor="w", pady=(4, 8))
+        cond.append("·".join(on))
+        T(inner, "    ".join(cond), 9, FAINT, wraplength=self.wrap).pack(anchor="w", pady=(6, 0))
+        hairline(inner, 14)
 
         body = row(inner)
         left = tk.Frame(body, bg=CARD)
         right = tk.Frame(body, bg=CARD)
         if self.narrow:
             left.pack(fill="x")
-            right.pack(fill="x", pady=(6, 0))
+            right.pack(fill="x", pady=(14, 0))
         else:
-            right.pack(side="right", anchor="n", padx=(12, 0))
+            right.pack(side="right", anchor="n", padx=(24, 0))
             left.pack(side="left", fill="x", expand=True, anchor="n")
 
+        blocks = []
         if w["mode"] == "flex":
             rt = next(iter(self._latest(w, "best").values()), None)
             cal = next(iter(self._latest(w, "calendar").values()), None)
             if rt:
-                self._offer_block(left, w, rt, self._detail(rt), "왕복 확인가", GOOD,
-                                  all_links(w["origin"], w["destination"], rt["depart"], rt["ret"], w["adults"]))
+                blocks.append(lambda p: self._offer(p, w, rt, self._detail(rt), "왕복 확인가",
+                                                    all_links(w["origin"], w["destination"], rt["depart"], rt["ret"], w["adults"])))
             if cal:
-                self._combo_block(left, w, cal, self._detail(cal),
-                                  all_links(w["origin"], w["destination"], cal["depart"], cal["ret"], w["adults"]), not rt)
-            if not rt and not cal:
-                T(left, "아직 확인 전이에요. '지금 확인'을 누르면 바로 조회해요.", 10, MUTED, bg=CARD).pack(anchor="w", pady=10)
+                blocks.append(lambda p: self._combo(p, w, cal, self._detail(cal),
+                                                    all_links(w["origin"], w["destination"], cal["depart"], cal["ret"], w["adults"]), not rt))
+            if not blocks:
+                blocks.append(lambda p: T(p, "아직 확인 전이에요. '지금 확인'을 누르면 바로 조회해요.", 10, MUTED).pack(anchor="w", pady=8))
         else:
             latest = self._latest(w, "best")
-            for p in w.get("date_pairs", []):
-                dep, ret = p[0], (p[1] if len(p) > 1 else "")
+            for p_ in w.get("date_pairs", []):
+                dep, ret = p_[0], (p_[1] if len(p_) > 1 else "")
                 key = f"{dep}|{ret}" + ("|bag" if w.get("include_bag") else "")
                 r = latest.get(key)
-                links_ = all_links(w["origin"], w["destination"], dep, ret, w["adults"])
-                if not r:
-                    box = tk.Frame(left, bg=PANEL)
-                    box.pack(fill="x", pady=4)
-                    T(box, f"{date_txt(dep, ret)}  ·  아직 확인 전", 11, MUTED, bg=PANEL).pack(anchor="w", padx=12, pady=12)
-                    continue
-                self._offer_block(left, w, r, self._detail(r), "왕복" if ret else "편도", GOOD, links_)
+                lk = all_links(w["origin"], w["destination"], dep, ret, w["adults"])
+                if r:
+                    blocks.append(lambda p, r=r, lk=lk: self._offer(p, w, r, self._detail(r),
+                                                                     "왕복 최저가" if r["ret"] else "편도 최저가", lk))
+                else:
+                    blocks.append(lambda p, dep=dep, ret=ret: T(p, f"{date_txt(dep, ret)}   아직 확인 전", 10, FAINT).pack(anchor="w"))
+        for i, b in enumerate(blocks):
+            if i:
+                hairline(left, 16)
+            b(left)
 
         from . import chart
-        img = chart.render(chart.watch_series(db, w), size=(400, 165), compact=True, bg=(26, 30, 38))
-        photo = ImageTk.PhotoImage(img.resize((400, 165), Image.LANCZOS))
+        img = chart.render(chart.watch_series(db, w), size=(380, 160), compact=True, bg=(21, 23, 28))
+        photo = ImageTk.PhotoImage(img.resize((380, 160), Image.LANCZOS))
         self._imgs.append(photo)
+        T(right, "가격 추이 · 최근 30일", 9, FAINT, True).pack(anchor="w")
         ch = tk.Label(right, image=photo, bg=CARD, cursor="hand2")
-        ch.pack(anchor="ne")
+        ch.pack(anchor="w", pady=(4, 0))
         ch.bind("<Button-1>", lambda _e: ChartWindow(self.app, w))
-        T(right, "그래프를 누르면 크게 보여요", 8, MUTED).pack(anchor="e")
 
         logs = [l for l in db.recent_logs(80) if l["watch_id"] == w["id"]][:1]
         if logs:
+            hairline(inner, 14)
             l0 = logs[0]
-            col = {"error": BAD, "warn": WARN}.get(l0["level"], MUTED)
-            T(inner, f"마지막 확인 {ago(l0['ts'])}  ·  " + l0["message"].splitlines()[0][:140], 9, col,
-              wraplength=self.wrap).pack(anchor="w", pady=(8, 0))
+            col = {"error": BAD, "warn": WARN}.get(l0["level"], FAINT)
+            T(inner, f"마지막 확인 {ago(l0['ts'])}   " + l0["message"].splitlines()[0][:140], 9, col,
+              wraplength=self.wrap).pack(anchor="w")
 
     def _toggle(self, w):
         w["enabled"] = not w["enabled"]
@@ -995,15 +1072,14 @@ class AlertsPage(ctk.CTkFrame):
             if not rows:
                 label(self.list, "아직 알림이 없어요.", 13, MUTED).pack(pady=40)
             for a in rows:
-                c = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=10)
-                c.pack(fill="x", padx=10, pady=4)
-                col = TIER_COLOR.get(a["tier"], MUTED)
-                ctk.CTkLabel(c, text=TIER_NAME.get(a["tier"], a["tier"]), font=font(11, "bold"), text_color="#fff",
-                             fg_color=col, corner_radius=6, width=56).pack(side="left", padx=12, pady=12)
-                label(c, a["title"] or "", 13, weight="bold").pack(side="left")
-                label(c, dt.datetime.fromtimestamp(a["ts"]).strftime("%m/%d %H:%M"), 11, MUTED).pack(side="left", padx=10)
+                c = tk.Frame(self.list, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+                c.pack(fill="x", padx=10, pady=3)
+                fg, bg = TIER_COLOR.get(a["tier"], (MUTED, CARD_HI))
+                Tag(c, TIER_NAME.get(a["tier"], a["tier"]), fg, bg).pack(side="left", padx=(14, 12), pady=12)
+                T(c, a["title"] or "", 10, TEXT, True).pack(side="left")
+                T(c, "   " + dt.datetime.fromtimestamp(a["ts"]).strftime("%m/%d %H:%M"), 9, FAINT).pack(side="left")
                 if a.get("url"):
-                    Btn(c, "열기", lambda u=a["url"]: webbrowser.open(u), width=56).pack(side="right", padx=10)
+                    Link(c, "열기 ›", lambda u=a["url"]: webbrowser.open(u), ACCENT, ACCENT_HI, 9, True).pack(side="right", padx=16)
         else:
             box = ctk.CTkTextbox(self.list, height=600, fg_color=PANEL, font=font(11), text_color=TEXT)
             box.pack(fill="both", expand=True, padx=10)
@@ -1175,11 +1251,15 @@ class App(ctk.CTk):
                              icon_path=resource("assets/icon.png"))
         self.sched = Scheduler(self.s, self.db, self.engine)
 
-        side = ctk.CTkFrame(self, fg_color=PANEL, width=210, corner_radius=0)
+        side = ctk.CTkFrame(self, fg_color=BG, width=200, corner_radius=0)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-        label(side, "FAREHUNT", 22, ACCENT, "bold").pack(anchor="w", padx=22, pady=(26, 0))
-        label(side, "항공권 특가 감시", 12, MUTED).pack(anchor="w", padx=22, pady=(0, 24))
+        ctk.CTkFrame(self, fg_color=LINE, width=1, corner_radius=0).pack(side="left", fill="y")
+        logo = tk.Frame(side, bg=BG)
+        logo.pack(anchor="w", padx=24, pady=(28, 0))
+        tk.Label(logo, text="FARE", font=(FAM, 15, "bold"), fg=TEXT, bg=BG).pack(side="left")
+        tk.Label(logo, text="HUNT", font=(FAM, 15, "bold"), fg=ACCENT, bg=BG).pack(side="left")
+        tk.Label(side, text="항공권 특가 감시", font=(FAM, 9), fg=FAINT, bg=BG).pack(anchor="w", padx=24, pady=(2, 28))
         self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         self.main.pack(side="left", fill="both", expand=True)
 
@@ -1187,21 +1267,26 @@ class App(ctk.CTk):
                       "알림 기록": AlertsPage(self), "설정": SettingsPage(self)}
         self.nav = {}
         for name in self.pages:
-            b = ctk.CTkButton(side, text=name, anchor="w", height=40, corner_radius=8, font=font(13, "bold"),
-                              fg_color="transparent", hover_color=CARD, text_color=MUTED,
+            r = tk.Frame(side, bg=BG)
+            r.pack(fill="x", padx=12, pady=1)
+            bar = tk.Frame(r, bg=BG, width=3)
+            bar.pack(side="left", fill="y")
+            b = ctk.CTkButton(r, text=name, anchor="w", height=38, corner_radius=8, font=font(13, "bold"),
+                              fg_color="transparent", hover_color=CARD_HI, text_color=FAINT,
                               command=lambda n=name: self.show(n))
-            b.pack(fill="x", padx=12, pady=2)
-            self.nav[name] = b
+            b.pack(side="left", fill="x", expand=True, padx=(6, 0))
+            self.nav[name] = (b, bar)
 
         bottom = ctk.CTkFrame(side, fg_color="transparent")
         bottom.pack(side="bottom", fill="x", padx=16, pady=16)
-        self.l_status = label(bottom, "● 감시 중", 12, GOOD)
+        self.l_status = label(bottom, "●  감시 중", 12, GOOD)
         self.l_status.pack(anchor="w")
         self.b_pause = Btn(bottom, "일시정지", self._pause, width=170)
         self.b_pause.pack(anchor="w", pady=(8, 0))
         self.l_toast = label(bottom, "", 11, MUTED, wraplength=170, justify="left")
         self.l_toast.pack(anchor="w", pady=(8, 0))
 
+        anim.fade_in(self, 260)
         self.current = None
         self.show("감시 목록" if (self.s.get("apify_token") or self.s.get("serpapi_key")) else "설정")
         self.tray = None
@@ -1218,8 +1303,10 @@ class App(ctk.CTk):
         if self.current:
             self.pages[self.current].pack_forget()
         self.current = name
-        for n, b in self.nav.items():
-            b.configure(fg_color=CARD if n == name else "transparent", text_color=TEXT if n == name else MUTED)
+        for n, (b, bar) in self.nav.items():
+            on = n == name
+            b.configure(fg_color=CARD_HI if on else "transparent", text_color=TEXT if on else FAINT)
+            anim.tween_color(bar, "bg", ACCENT if on else BG, 180)
         p = self.pages[name]
         p.pack(fill="both", expand=True)
         if hasattr(p, "refresh"):
@@ -1236,7 +1323,7 @@ class App(ctk.CTk):
 
     def _pause(self):
         self.sched.paused = not self.sched.paused
-        self.l_status.configure(text="● 일시정지" if self.sched.paused else "● 감시 중",
+        self.l_status.configure(text="●  일시정지" if self.sched.paused else "●  감시 중",
                                 text_color=WARN if self.sched.paused else GOOD)
         self.b_pause.configure(text="다시 시작" if self.sched.paused else "일시정지")
 
@@ -1294,11 +1381,12 @@ class App(ctk.CTk):
 
     def hide(self):
         if self.tray:
-            self.withdraw()
+            anim.fade_out(self, self.withdraw)
         else:
             self.quit_app()
 
     def restore(self):
+        anim.fade_in(self)
         self.deiconify()
         self.lift()
         self.focus_force()

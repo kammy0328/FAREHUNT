@@ -508,3 +508,10 @@ def test_flight_numbers_and_pitch():
     assert nav.extra["legs"][0]["flight"] == "MM 701"
     alts = Engine.alternatives([nav, sky])
     assert len(alts) == 1 and alts[0]["price"] == 1     # same flight -> listed once, cheapest
+
+
+def test_anim_helpers():
+    from farehunt import anim
+    assert anim.mix("#000000", "#ffffff", 0) == "#000000" and anim.mix("#000000", "#ffffff", 1) == "#ffffff"
+    assert anim.mix("#ff0000", "#0000ff", 0.5) == "#800080"
+    assert anim.ease_out(0) == 0 and anim.ease_out(1) == 1 and anim.ease_out(0.5) > 0.5

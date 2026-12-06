@@ -9,16 +9,16 @@ import customtkinter as ctk
 
 from . import places
 
-BG = "#0d0f13"
-PANEL = "#14171d"
-CARD = "#1a1e26"
-CARD_HI = "#222733"
-LINE = "#2a303c"
-TEXT = "#e8eaef"
-MUTED = "#a3abb9"
+BG = "#0b0c0f"
+PANEL = "#15171c"
+CARD = "#15171c"
+CARD_HI = "#1d2027"
+LINE = "#262a32"
+TEXT = "#eceef2"
+MUTED = "#9aa1ad"
 ACCENT = "#ff6a3d"
 ACCENT_HI = "#ff8559"
-RANGE = "#4a2a20"
+RANGE = "#3a2219"
 SUN = "#ff7b7b"
 SAT = "#7fb2ff"
 WEEK = "월화수목금토일"
@@ -182,6 +182,8 @@ class DateRangePicker(ctk.CTkToplevel):
     def __init__(self, master, on_done, start: dt.date | None = None, end: dt.date | None = None):
         super().__init__(master)
         self.title("날짜 선택")
+        from . import anim
+        anim.fade_in(self, 160)
         self.configure(fg_color=BG)
         self.resizable(False, False)
         self.transient(master)
