@@ -20,7 +20,7 @@ from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERS
 from .db import DB
 from .engine import Engine, fmt
 from .links import all_links
-from . import airlines, anim, i18n, places
+from . import airlines, anim, fx, i18n, places
 from .pickers import DateRangePicker, PlacePicker
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
@@ -826,7 +826,13 @@ class CardCanvas:
         return y
 
     def price_line(self, x, y, price, dates, key, normal=TEXT):
-        it, pw, ph = self.text(x, y, fmt(price), 20, normal, True)
+        nz = i18n.NO_YEN
+        it, pw, ph = self.text(x, y, nz + fmt(price), 20, normal, True)
+        if i18n.lang() == "ja" and i18n.FX["rate"]:      # yen next to the big won price
+            yit, yw, _ = self.text(x + pw + px(10), y + ph - px(26), f"≈ {i18n.yen(price)}", 13, TEXT, True)
+            pw += px(10) + yw
+        else:
+            yit = None
         prev = self.page.shown.get(key)
         self.page.shown[key] = price
         if prev is not None and abs(prev - price) >= 1:
@@ -836,7 +842,9 @@ class CardCanvas:
             def roll(i=1):
                 v = prev + (price - prev) * anim.ease_out(i / steps)
                 try:
-                    self.cv.itemconfigure(it, text=fmt(v if i < steps else price),
+                    if yit:
+                        self.cv.itemconfigure(yit, text=f"≈ {i18n.yen(v if i < steps else price)}")
+                    self.cv.itemconfigure(it, text=nz + fmt(v if i < steps else price),
                                           fill=anim.mix(col, normal, max(0, (i - steps * 0.4) / (steps * 0.6))))
                 except tk.TclError:
                     return
@@ -1305,7 +1313,8 @@ class WatchesPage(ctk.CTkFrame):
         tot_a = sum(estimate_monthly(w, ws)["apify_usd"] for w in ws if w["enabled"])
         over = tot_g > SERPAPI_FREE or tot_a > 5
         self.l_usage.configure(
-            text=f"감시 {sum(1 for w in ws if w['enabled'])}개 실행 중  ·  예상 월 사용량 구글 {tot_g}/{SERPAPI_FREE}회, Apify ${tot_a:.2f}/$5",
+            text=f"감시 {sum(1 for w in ws if w['enabled'])}개 실행 중  ·  예상 월 사용량 구글 {tot_g}/{SERPAPI_FREE}회, Apify ${tot_a:.2f}/$5"
+                 + self.app.fx_text(),
             text_color=WARN if over else FAINT)
         if not ws:
             label(self.list, "감시가 없어요. 오른쪽 위 '+ 감시 추가'로 시작하세요.", 13, MUTED).pack(pady=60)
@@ -1833,7 +1842,9 @@ class App(ctk.CTk):
         if self.frameless:
             self.overrideredirect(True)
         self.current = None
+        self._load_fx()
         self._build_ui()
+        self.after(6 * 3600 * 1000, self._fx_tick)
         if self.frameless:
             self.after(0, self._win_frameless_fix)
 
@@ -1916,6 +1927,10 @@ class App(ctk.CTk):
             self._winbtn(right, "max", self.toggle_max, CARD_HI, "최대화").pack(side="right", fill="y")
             self._winbtn(right, "min", self.minimize, CARD_HI, "최소화").pack(side="right", fill="y")
         self._lang_toggle(right).pack(side="right", padx=px((0, 14)), pady=px(7))
+
+    def _fx_tick(self):
+        self._load_fx()
+        self.after(6 * 3600 * 1000, self._fx_tick)
 
     def _lang_toggle(self, parent):
         """KR / JP pill: switches the screen language and rebuilds the window in place."""
@@ -2098,6 +2113,22 @@ class App(ctk.CTk):
         except Exception:  # noqa: BLE001
             pass
 
+    # ---------------------------------------------------------------- yen (Japanese screen)
+    def _load_fx(self, fetch=True):
+        rate, _ = fx.cached(self.s)
+        i18n.FX["rate"] = float(rate) if (rate and i18n.lang() == "ja") else None
+        if fetch and i18n.lang() == "ja":
+            fx.refresh_async(self.s, lambda r, t: self.events.put(("fx", {})))
+
+    def fx_text(self) -> str:
+        if i18n.lang() != "ja":
+            return ""
+        rate, ts = fx.cached(self.s)
+        if not rate:
+            return "  ·  為替レート取得中"
+        when = dt.datetime.fromtimestamp(float(ts or time.time())).strftime("%m/%d %H:%M")
+        return f"  ·  ¥1 = {1 / float(rate):,.2f}ウォン ({when} 更新)"
+
     # ---------------------------------------------------------------- language
     def switch_lang(self, lang):
         if lang == i18n.lang():
@@ -2106,6 +2137,7 @@ class App(ctk.CTk):
 
         def rebuild():
             i18n.set_lang(lang)
+            self._load_fx()
             set_family()
             for t in list(self.winfo_children()):
                 if isinstance(t, tk.Toplevel):
@@ -2215,6 +2247,9 @@ class App(ctk.CTk):
                     wp.just_done.add(data.get("watch_id"))
                 if kind == "alert":
                     self.toast_status(data["title"], ACCENT)
+                if kind == "fx":
+                    self._load_fx(fetch=False)
+                    self.refresh_all()
         except queue.Empty:
             pass
         if changed and self.current in ("감시 목록", "알림 기록") and self.state() != "withdrawn":

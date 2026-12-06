@@ -11,6 +11,8 @@ import re
 import tkinter as tk
 
 LANG = {"v": "ko"}
+FX = {"rate": None}          # yen per won; when set, Japanese prices also show yen
+NO_YEN = "\u2060"            # word joiner at the start of a string: translate, but don't append yen
 HANGUL = re.compile(r"[가-힣ㄱ-ㅎ]")
 
 PLACES_JA = {
@@ -162,7 +164,7 @@ UI_JA = {
     "봇 토큰": "ボットトークン", "아침 요약 · 문제 알림": "朝のまとめ · エラー通知",
     "매일 정한 시각에 감시별 현재 최저가, 어제 대비 변화, 가격 그래프, API 사용량을 텔레그램으로 보내요. 같은 소스가 3번 연속 실패하거나 키·사용량 문제가 생기면 바로 알려드려요. 앱이 꺼져 있으면 요약이 오지 않으니 그것도 신호예요.":
         "毎日決まった時刻に、監視ごとの最安値、前日比、価格グラフ、API使用量をTelegramで送ります。同じソースが3回連続で失敗したり、キー·使用量に問題が出たらすぐお知らせします。アプリが止まっているとまとめが届かないので、それも合図になります。",
-    "위탁수하물 요금표": "受託手荷物の料金表",
+    "위탁수하물 요금표": "受託手荷物の料金表", "위탁수하물": "受託手荷物",
     "1인·편도·첫 번째 위탁수하물 사전 구매 요금(원). 0이면 운임에 포함. 2026년 가을 일본 노선 기준이라 가끔 항공사 홈페이지에서 확인해 고쳐주세요. 목록에 없는 항공사는 40,000원으로 추정해요.":
         "1人·片道·1個目の受託手荷物の事前購入料金(ウォン)。0なら運賃に込み。2026年秋の日本路線基準なので、ときどき航空会社のサイトで確認して直してください。リストにない航空会社は40,000ウォンと推定します。",
     "앱": "アプリ", "SerpApi 확인 실패": "SerpApi の確認に失敗", "텔레그램 확인 실패": "Telegram の確認に失敗", "전송 실패": "送信失敗",
@@ -217,6 +219,7 @@ UI_JA = {
 WEEK_KO, WEEK_JA = "월화수목금토일", "月火水木金土日"
 _UNIT = {"시": "時", "원": "ウォン", "일": "日", "분": "分", "박": "泊", "회": "回", "명": "名", "개": "件", "월": "月",
          "년": "年", "인치": "インチ", "건": "件", "시간": "時間", "달": "か月"}
+_WON = re.compile(r"(\d[\d,]*)(\s?)원")
 _NUM = re.compile(r"(\d)(\s?)(인치|시간|시|원|일|분|박|회|명|개|월|년|건)")
 _WEEK = re.compile(r"\(([월화수목금토일])\)")
 
@@ -240,6 +243,10 @@ def set_lang(lang: str):
         _build()
 
 
+def yen(won: float) -> str:
+    return f"¥{won * FX['rate']:,.0f}" if FX["rate"] else ""
+
+
 def lang() -> str:
     return LANG["v"]
 
@@ -252,6 +259,16 @@ def tr(s):
     hit = _JA.get(s) or _JA.get(s.strip())
     if hit:
         return hit
+    yen = FX["rate"] if not s.startswith(NO_YEN) else None
+
+    def won(m):
+        txt = f"{m.group(1)}{m.group(2)}ウォン"
+        try:
+            v = float(m.group(1).replace(",", ""))
+        except ValueError:
+            return txt
+        return txt + (f" (¥{v * yen:,.0f})" if yen and v >= 1000 else "")
+    s = _WON.sub(won, s)
     out = _WEEK.sub(lambda m: f"({WEEK_JA[WEEK_KO.index(m.group(1))]})", s)
     out = _RX.sub(lambda m: _JA[m.group(0)], out)
     out = _NUM.sub(lambda m: m.group(1) + m.group(2) + _UNIT[m.group(3)], out)

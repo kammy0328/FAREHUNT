@@ -647,3 +647,16 @@ def test_japanese_screen_text():
     finally:
         i18n.set_lang("ko")
     assert i18n.tr("감시 목록") == "감시 목록"
+
+
+def test_yen_in_japanese_mode():
+    from farehunt import i18n
+    i18n.set_lang("ja")
+    i18n.FX["rate"] = 0.12
+    try:
+        assert i18n.tr("281,000원") == "281,000ウォン (¥33,720)"
+        assert i18n.tr(i18n.NO_YEN + "281,000원") == i18n.NO_YEN + "281,000ウォン"
+        assert i18n.yen(100000) == "¥12,000"
+    finally:
+        i18n.FX["rate"] = None
+        i18n.set_lang("ko")
