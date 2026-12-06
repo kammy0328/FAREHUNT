@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 
 def app_dir() -> Path:
@@ -146,7 +146,7 @@ def estimate_monthly(w: dict) -> dict:
     g = int(runs * pairs) if src.get("google") else 0
     per = SKY_RESULTS_PER_SEARCH
     rh = w.get("return_hours")
-    if rh and int(rh[0]) > int(rh[1]):   # + next-day early-morning search
+    if rh and int(rh[0]) > int(rh[1]) and not src.get("naver"):   # next-day search falls back to Skyscanner
         per += NEXT_DAY_SKY_RESULTS
     usd = runs * pairs * per * APIFY_PER_ROW if src.get("skyscanner") else 0
     return {"google": g, "apify_usd": round(usd, 2)}

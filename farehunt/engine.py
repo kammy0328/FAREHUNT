@@ -203,7 +203,7 @@ class Engine:
     def _collect(self, w, dep, ret) -> tuple[list[Offer], dict, list[str]]:
         """All offers for one date pair. A return window that crosses midnight (e.g. 17~1시) also
         covers flights leaving just after midnight on the next day: those need a second search
-        dated ret+1 (Naver + a small Skyscanner search; Google is skipped to save its free quota)."""
+        dated ret+1 (Naver, free; a small Skyscanner search only if Naver is off; Google skipped)."""
         rh = w.get("return_hours")
         if not (ret and rh and int(rh[0]) > int(rh[1])):
             offers, insights, errors = self._collect_once(w, dep, ret)
@@ -213,8 +213,9 @@ class Engine:
         offers, insights, errors = self._collect_once(same_day, dep, ret)
         nxt = (dt.date.fromisoformat(ret) + dt.timedelta(days=1)).isoformat()
         src = w.get("sources", {})
+        # free Naver when it is on; Skyscanner (small search) only as a fallback
         late = dict(w, return_hours=[0, int(rh[1])], _sky_max=NEXT_DAY_SKY_RESULTS,
-                    sources={"skyscanner": bool(src.get("skyscanner")), "naver": bool(src.get("naver"))})
+                    sources={"naver": True} if src.get("naver") else {"skyscanner": bool(src.get("skyscanner"))})
         if any(late["sources"].values()):
             o2, _, e2 = self._collect_once(late, dep, nxt)
             for o in o2:

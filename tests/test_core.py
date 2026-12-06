@@ -455,7 +455,7 @@ def test_return_window_past_midnight(env):
     w = new_watch(mode="fixed", date_pairs=[[dep, ret]], outbound_hours=[9, 16], return_hours=[17, 1],
                   include_bag=False, sources={"google": True, "skyscanner": True, "naver": False})
     msg = eng.check_watch(w)
-    assert ("sky", ret, [17, 23], None) in calls and ("sky", nxt, [0, 1], 10) in calls
+    assert ("sky", ret, [17, 23], None) in calls and ("sky", nxt, [0, 1], 10) in calls   # naver off -> sky fallback
     assert ("google", ret, [17, 23]) in calls and not any(c[0] == "google" and c[1] == nxt for c in calls)
     assert "200,000원" in msg            # next-day 00:30 return wins; 08:00 return filtered out
     best = [r for r in db.latest(w["id"], 10) if r["source"] == "best"][0]
@@ -468,3 +468,16 @@ def test_return_past_midnight_migration(tmp_path):
     p.write_text(json.dumps({"watches": [dict(new_watch(), id="keep", return_hours=[17, 23])]}))
     w = Settings(p).watches()[0]
     assert w["return_hours"] == [17, 1] and w["id"] == "keep"
+
+
+def test_next_day_search_uses_naver_when_on(env):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=32)).isoformat()
+    nxt = (dt.date.today() + dt.timedelta(days=33)).isoformat()
+    nav = []
+    fake.naver = lambda w, d, r: nav.append(r) or []
+    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], return_hours=[17, 1],
+                  sources={"google": False, "skyscanner": True, "naver": True})
+    eng.check_watch(w)
+    assert nav == [ret, nxt] and [c for c in fake.calls if c[0] == "sky"] == [("sky", dep, ret)]

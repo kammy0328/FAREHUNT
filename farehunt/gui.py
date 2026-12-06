@@ -502,7 +502,7 @@ class WatchEditor(ctk.CTkToplevel):
             a, b = self.time_rows["return_hours"]
             x, y = self._hour(a.get()), self._hour(b.get())
             self.l_wrap.configure(text=(f"끝 시각이 시작보다 빠르면 다음날 새벽까지 포함해요: 귀국일 {x}시부터 다음날 {y}시 59분 출발까지 "
-                                        "(다음날 새벽편은 네이버·스카이스캐너로 한 번 더 조회)")
+                                        "(다음날 새벽편은 네이버로 한 번 더 조회, 네이버를 끄면 스카이스캐너로)")
                                   if x is not None and y is not None and x > y else "")
         if not hasattr(self, "l_cost") or not hasattr(self, "o_int"):
             return
