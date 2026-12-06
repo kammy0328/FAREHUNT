@@ -52,8 +52,18 @@ def resource(rel: str) -> str:
     return os.path.join(base, rel)
 
 
+import weakref
+
+_CTK_FONTS: list = []   # weak refs, so a language switch can swap the family in place (CTkFont is unhashable)
+UI_FAMILIES = {"Malgun Gothic", "Yu Gothic UI", "Noto Sans CJK KR", "Noto Sans CJK JP"}
+
+
 def font(size=13, weight="normal"):
-    return ctk.CTkFont(family=FAM, size=size, weight=weight)
+    f = ctk.CTkFont(family=FAM, size=size, weight=weight)
+    _CTK_FONTS.append(weakref.ref(f))
+    if len(_CTK_FONTS) > 4000:
+        _CTK_FONTS[:] = [r for r in _CTK_FONTS if r() is not None]
+    return f
 
 
 def ago(ts):
@@ -1933,20 +1943,29 @@ class App(ctk.CTk):
         self.after(6 * 3600 * 1000, self._fx_tick)
 
     def _lang_toggle(self, parent):
-        """KR / JP pill: switches the screen language and rebuilds the window in place."""
-        h = px(24)
+        """KR / JP pill. Switching re-translates the window in place (no rebuild), so it is instant."""
         f = tk.Frame(parent, bg=LINE, padx=1, pady=1)
         inner = tk.Frame(f, bg=PANEL)
         inner.pack(fill="both", expand=True)
+        self._pill = {}
         for code, txt in (("ko", "KR"), ("ja", "JP")):
-            on = i18n.lang() == code
-            b = tk.Label(inner, text=txt, font=F(8, True), fg="#ffffff" if on else FAINT, bg=ACCENT if on else PANEL,
-                         padx=px(9), pady=0, cursor="hand2", height=1)
+            b = tk.Label(inner, text=txt, font=F(8, True), padx=px(9), pady=0, cursor="hand2", height=1)
             b.pack(side="left", fill="y", padx=1, pady=1)
-            if not on:
-                anim.hover(b, "fg", FAINT, TEXT)
-                b.bind("<Button-1>", lambda _e, c=code: self.switch_lang(c))
+            b.bind("<Button-1>", lambda _e, c=code: self.switch_lang(c))
+            b.bind("<Enter>", lambda _e, c=code: self._pill_hover(c, True))
+            b.bind("<Leave>", lambda _e, c=code: self._pill_hover(c, False))
+            self._pill[code] = b
+        self._paint_pill()
         return f
+
+    def _paint_pill(self):
+        for code, b in self._pill.items():
+            on = i18n.lang() == code
+            b.configure(fg="#ffffff" if on else FAINT, bg=ACCENT if on else PANEL)
+
+    def _pill_hover(self, code, inside):
+        if i18n.lang() != code:
+            self._pill[code].configure(fg=TEXT if inside else FAINT)
 
     def _winbtn(self, parent, kind, cmd, hover_bg, tip=""):
         w, h = px(46), px(38)
@@ -2131,25 +2150,25 @@ class App(ctk.CTk):
 
     # ---------------------------------------------------------------- language
     def switch_lang(self, lang):
+        """Instant: swap the language, re-translate the existing widgets, redraw only the visible page."""
         if lang == i18n.lang():
             return
         self.s.set("lang", lang)
-
-        def rebuild():
-            i18n.set_lang(lang)
-            self._load_fx()
-            set_family()
-            for t in list(self.winfo_children()):
-                if isinstance(t, tk.Toplevel):
-                    t.destroy()
-            for wdg in (self.top, self.body, *getattr(self, "_grips", [])):
-                wdg.destroy()
-            self._max_cv = None
-            self._build_ui()
-            self._update_max_icon()
-            self.title(f"{APP_NAME}  ·  항공권 특가 감시")
-            anim.fade_in(self, 220)
-        anim.fade_out(self, rebuild, 140)
+        old = FAM
+        i18n.set_lang(lang)
+        set_family()
+        self._load_fx()
+        _CTK_FONTS[:] = [r for r in _CTK_FONTS if r() is not None]
+        for r in _CTK_FONTS:
+            try:
+                r().configure(family=FAM)
+            except Exception:  # noqa: BLE001
+                pass
+        i18n.retranslate(self, FAM, UI_FAMILIES - {FAM} | {old})
+        self._paint_pill()
+        p = self.pages.get(self.current)
+        if p is not None and hasattr(p, "refresh"):
+            p.refresh()
 
     # ---------------------------------------------------------------- intro
     def _intro(self, total_ms=1500):

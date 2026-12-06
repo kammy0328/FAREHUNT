@@ -293,10 +293,20 @@ def install():
 
     lab_init, lab_conf = tk.Label.__init__, tk.Label.configure
 
+    # every hook remembers the original (Korean) text and font, so a language switch can
+    # re-translate the live widgets in place instead of rebuilding the window
+    def remember(self, kw):
+        if "text" in kw:
+            self._ko = kw["text"]
+        if "font" in kw:
+            self._ko_font = kw["font"]
+
     def label_init(self, master=None, cnf=None, **kw):
         if cnf:
             kw.update(cnf)
+        orig = dict(kw)
         lab_init(self, master, **fix_kw(kw, "text"))
+        remember(self, orig)
 
     def label_conf(self, cnf=None, **kw):
         if isinstance(cnf, dict):
@@ -304,9 +314,11 @@ def install():
             cnf = None
         if cnf is not None:
             return lab_conf(self, cnf)
-        return lab_conf(self, **fix_kw(kw, "text"))
+        remember(self, kw)
+        return lab_conf(self, **fix_kw(dict(kw), "text"))
 
     def label_set(self, key, value):
+        remember(self, {key: value})
         lab_conf(self, **{key: tr(value) if key == "text" else value})
 
     tk.Label.__init__ = label_init
@@ -316,11 +328,17 @@ def install():
     c_text, c_item = tk.Canvas.create_text, tk.Canvas.itemconfigure
 
     def create_text(self, *a, **kw):
-        return c_text(self, *a, **fix_kw(kw, "text"))
+        t = kw.get("text")
+        it = c_text(self, *a, **fix_kw(kw, "text"))
+        if isinstance(t, str) and HANGUL.search(t):
+            self.__dict__.setdefault("_ko_items", {})[it] = t
+        return it
 
     def itemconf(self, tag_or_id, cnf=None, **kw):
         if cnf is None and not kw:
             return c_item(self, tag_or_id)
+        if "text" in kw and isinstance(tag_or_id, int):
+            self.__dict__.setdefault("_ko_items", {})[tag_or_id] = kw["text"]
         return c_item(self, tag_or_id, cnf, **fix_kw(kw, "text"))
 
     tk.Canvas.create_text = create_text
@@ -329,9 +347,15 @@ def install():
     m_add, m_conf = tk.Menu.add_command, tk.Menu.entryconfigure
 
     def add_command(self, cnf=None, **kw):
-        return m_add(self, cnf or {}, **fix_kw(kw, "label"))
+        lab = kw.get("label")
+        r = m_add(self, cnf or {}, **fix_kw(kw, "label"))
+        if isinstance(lab, str):
+            self.__dict__.setdefault("_ko_entries", {})[self.index("end")] = lab
+        return r
 
     def entryconf(self, index, cnf=None, **kw):
+        if "label" in kw and isinstance(index, int):
+            self.__dict__.setdefault("_ko_entries", {})[index] = kw["label"]
         return m_conf(self, index, cnf, **fix_kw(kw, "label"))
 
     tk.Menu.add_command = add_command
@@ -349,7 +373,10 @@ def install():
     w_title = tk.Wm.wm_title
 
     def title(self, string=None):
-        return w_title(self) if string is None else w_title(self, tr(string))
+        if string is None:
+            return w_title(self)
+        self._ko_title = string
+        return w_title(self, tr(string))
 
     tk.Wm.wm_title = tk.Wm.title = title
 
@@ -358,8 +385,51 @@ def install():
         e_init = ctk.CTkEntry.__init__
 
         def entry_init(self, *a, **kw):
+            self._ko_ph = kw.get("placeholder_text")
             e_init(self, *a, **fix_kw(kw, "placeholder_text"))
 
         ctk.CTkEntry.__init__ = entry_init
     except Exception:  # noqa: BLE001
         pass
+
+
+def retranslate(root, family: str, old_families: set[str]):
+    """Re-apply the current language to every live widget under root (Toplevels included).
+    Labels, canvas texts, menu entries, entry placeholders and window titles go back to their
+    remembered Korean original and through tr() again; fonts of the old UI family get the new one."""
+    stack = [root]
+    while stack:
+        w = stack.pop()
+        try:
+            stack.extend(w.winfo_children())
+        except tk.TclError:
+            continue
+        try:
+            if isinstance(w, tk.Label):
+                kw = {}
+                if getattr(w, "_ko", None) is not None:
+                    kw["text"] = w._ko
+                f = getattr(w, "_ko_font", None)
+                if isinstance(f, tuple) and f and f[0] in old_families:
+                    kw["font"] = (family,) + tuple(f[1:])
+                if kw:
+                    w.configure(**kw)
+            elif isinstance(w, tk.Canvas):
+                for it, t in list(getattr(w, "_ko_items", {}).items()):
+                    if w.type(it):
+                        w.itemconfigure(it, text=t)
+            elif isinstance(w, tk.Menu):
+                for i, t in getattr(w, "_ko_entries", {}).items():
+                    w.entryconfigure(i, label=t)
+            if getattr(w, "_ko_title", None):
+                w.title(w._ko_title)
+            ph = getattr(w, "_ko_ph", None)
+            if ph is not None and hasattr(w, "_placeholder_text"):
+                active = getattr(w, "_placeholder_text_active", False)
+                if active:
+                    w._deactivate_placeholder()
+                w._placeholder_text = tr(ph)
+                if active:
+                    w._activate_placeholder()
+        except tk.TclError:
+            pass
