@@ -1,0 +1,147 @@
+"""Tiny dark-theme line chart rendered with Pillow (used in the app and in Telegram summaries)."""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import os
+
+from PIL import Image, ImageDraw, ImageFont
+
+BG = (13, 15, 19)
+GRID = (42, 48, 60)
+TEXT = (232, 234, 239)
+MUTED = (138, 145, 160)
+COLORS = [(255, 106, 61), (62, 207, 142), (90, 169, 255), (245, 176, 65), (190, 120, 255), (255, 92, 150)]
+
+_FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\malgun.ttf",
+    r"C:\Windows\Fonts\malgunbd.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+]
+
+
+def _font(size):
+    for p in _FONT_CANDIDATES:
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def daily_min(rows: list[dict]) -> list[tuple[dt.date, float]]:
+    """rows: {'price','ts'} -> [(date, min price)] sorted."""
+    by = {}
+    for r in rows:
+        d = dt.date.fromtimestamp(r["ts"])
+        by[d] = min(by.get(d, float("inf")), r["price"])
+    return sorted(by.items())
+
+
+def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subtitle: str = "",
+           size=(960, 440), scale=2) -> Image.Image:
+    W, H = size[0] * scale, size[1] * scale
+    img = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(img)
+    f_title, f_small, f_tick = _font(20 * scale), _font(13 * scale), _font(12 * scale)
+    pad_l, pad_r, pad_t, pad_b = 92 * scale, 28 * scale, 70 * scale, 46 * scale
+    d.text((24 * scale, 16 * scale), title, font=f_title, fill=TEXT)
+    if subtitle:
+        d.text((24 * scale, 44 * scale), subtitle, font=f_small, fill=MUTED)
+
+    pts = [(x, y) for s in series.values() for x, y in s]
+    if not pts:
+        d.text((W // 2 - 90 * scale, H // 2), "아직 가격 기록이 없어요", font=f_small, fill=MUTED)
+        return img
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x0, x1 = min(xs), max(xs)
+    if x0 == x1:
+        x0 -= dt.timedelta(days=1)
+        x1 += dt.timedelta(days=1)
+    y0, y1 = min(ys), max(ys)
+    span = max(y1 - y0, y1 * 0.05, 1)
+    y0, y1 = y0 - span * 0.12, y1 + span * 0.12
+    pw, ph = W - pad_l - pad_r, H - pad_t - pad_b
+
+    def X(v):
+        return pad_l + (v - x0).days / max((x1 - x0).days, 1) * pw
+
+    def Y(v):
+        return pad_t + (1 - (v - y0) / (y1 - y0)) * ph
+
+    for i in range(5):  # horizontal grid + price labels
+        v = y0 + (y1 - y0) * i / 4
+        yy = Y(v)
+        d.line([(pad_l, yy), (W - pad_r, yy)], fill=GRID, width=scale)
+        lab = f"{v / 10000:,.1f}만"
+        d.text((pad_l - 10 * scale - d.textlength(lab, font=f_tick), yy - 8 * scale), lab, font=f_tick, fill=MUTED)
+    days = (x1 - x0).days
+    step = max(1, days // 6)
+    k = 0
+    while k <= days:  # date labels
+        v = x0 + dt.timedelta(days=k)
+        lab = v.strftime("%m/%d")
+        d.text((X(v) - d.textlength(lab, font=f_tick) / 2, H - pad_b + 12 * scale), lab, font=f_tick, fill=MUTED)
+        k += step
+
+    for i, (name, s) in enumerate(series.items()):
+        c = COLORS[i % len(COLORS)]
+        if len(s) > 1:
+            d.line([(X(x), Y(y)) for x, y in s], fill=c, width=3 * scale, joint="curve")
+        for x, y in s:
+            r = 4 * scale
+            d.ellipse([X(x) - r, Y(y) - r, X(x) + r, Y(y) + r], fill=c)
+        lo = min(s, key=lambda p: p[1])  # mark the series low
+        lab = f"최저 {lo[1]:,.0f}"
+        lw = d.textlength(lab, font=f_tick)
+        tx = X(lo[0]) + 6 * scale
+        if tx + lw > W - 4 * scale:
+            tx = X(lo[0]) - lw - 6 * scale
+        d.text((tx, Y(lo[1]) + 6 * scale), lab, font=f_tick, fill=c)
+    # legend, right-aligned on the title row
+    x = W - pad_r
+    for i, name in reversed(list(enumerate(series.keys()))):
+        c = COLORS[i % len(COLORS)]
+        tw = d.textlength(name, font=f_small)
+        x -= tw
+        d.text((x, 20 * scale), name, font=f_small, fill=TEXT)
+        x -= 16 * scale
+        d.ellipse([x, 24 * scale, x + 10 * scale, 34 * scale], fill=c)
+        x -= 18 * scale
+    return img
+
+
+def to_png(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def watch_series(db, w: dict, days: int = 30) -> dict[str, list]:
+    """Daily lowest 'best' price per date pair (fixed) or the whole window (flex)."""
+    out = {}
+    if w["mode"] == "flex":
+        keys = [("flex", "최저 조합 (편도 2장 합계)")]
+    else:
+        keys = []
+        for p in w.get("date_pairs", []):
+            dep, ret = p[0], (p[1] if len(p) > 1 else "")
+            label = f"{dep[5:].replace('-', '/')}~{ret[5:].replace('-', '/')}" if ret else dep[5:].replace('-', '/')
+            keys.append((f"{dep}|{ret}", label))
+    suffix = "|bag" if w.get("include_bag") else ""
+    src = "calendar" if w["mode"] == "flex" else "best"
+    for key, label in keys:
+        rows = db.history(w["id"], key + suffix, src, days=days)
+        if rows:
+            out[label] = daily_min(rows)
+    return out
+
+
+def subtitle(w: dict) -> str:
+    if w["mode"] == "flex":
+        return "최근 30일 하루 최저가 · 편도 캘린더 합계 (시간·수하물 조건 전)"
+    return "최근 30일 하루 최저가" + (" · 위탁수하물 포함" if w.get("include_bag") else "")

@@ -10,7 +10,7 @@ ENDPOINT = "https://serpapi.com/search.json"
 
 
 def build_params(api_key, origin, dest, depart, ret, adults=1, nonstop=False,
-                 outbound_after=None, return_after=None, currency="KRW"):
+                 outbound_hours=None, return_hours=None, currency="KRW"):
     p = {
         "engine": "google_flights",
         "api_key": api_key,
@@ -28,10 +28,10 @@ def build_params(api_key, origin, dest, depart, ret, adults=1, nonstop=False,
         p["return_date"] = ret
     if nonstop:
         p["stops"] = 1
-    if outbound_after is not None:
-        p["outbound_times"] = f"{int(outbound_after)},23"
-    if ret and return_after is not None:
-        p["return_times"] = f"{int(return_after)},23"
+    if outbound_hours:
+        p["outbound_times"] = f"{int(outbound_hours[0])},{int(outbound_hours[1])}"
+    if ret and return_hours:
+        p["return_times"] = f"{int(return_hours[0])},{int(return_hours[1])}"
     return p
 
 
@@ -65,17 +65,18 @@ def parse(data: dict, depart: str, ret: str) -> tuple[list[Offer], dict]:
                 stops=max(len(legs) - 1, 0),
                 url=url,
                 agent="Google 항공편",
+                extra={"leg_airlines": [airlines[0]] * (2 if ret else 1) if airlines else []},
             ))
     insights = data.get("price_insights") or {}
     return offers, insights
 
 
 def search(api_key, origin, dest, depart, ret="", adults=1, nonstop=False,
-           outbound_after=None, return_after=None, currency="KRW", timeout=60):
+           outbound_hours=None, return_hours=None, currency="KRW", timeout=60):
     if not api_key:
         raise SourceError("SerpApi 키가 설정되지 않았어요")
     params = build_params(api_key, origin, dest, depart, ret, adults, nonstop,
-                          outbound_after, return_after, currency)
+                          outbound_hours, return_hours, currency)
     try:
         r = requests.get(ENDPOINT, params=params, timeout=timeout)
     except requests.RequestException as e:

@@ -104,9 +104,9 @@ class DB:
             "SELECT * FROM observations WHERE watch_id=? ORDER BY ts DESC LIMIT ?", (watch_id, limit)
         )
 
-    def latest_best(self, watch_id):
+    def latest_best(self, watch_id, source="best"):
         r = self._all(
-            "SELECT * FROM observations WHERE watch_id=? AND source='best' ORDER BY ts DESC LIMIT 1", (watch_id,)
+            "SELECT * FROM observations WHERE watch_id=? AND source=? ORDER BY ts DESC LIMIT 1", (watch_id, source)
         )
         return r[0] if r else None
 

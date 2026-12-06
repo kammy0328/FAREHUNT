@@ -41,13 +41,17 @@ def hour_of(ts: str) -> int | None:
         return None
 
 
-def passes_time_filter(o: Offer, outbound_after: int | None, return_after: int | None) -> bool:
-    if outbound_after is not None:
-        h = hour_of(o.depart_time)
-        if h is not None and h < outbound_after:
-            return False
-    if return_after is not None and o.return_date:
-        h = hour_of(o.return_time)
-        if h is not None and h < return_after:
-            return False
+def in_range(hour: int | None, rng) -> bool:
+    """rng = [from, to] inclusive hours (to=16 means up to 16:59). None/empty = any."""
+    if hour is None or not rng:
+        return True
+    a, b = int(rng[0]), int(rng[1])
+    return a <= hour <= b if a <= b else (hour >= a or hour <= b)  # overnight range e.g. [22, 2]
+
+
+def passes_time_filter(o: Offer, outbound_hours=None, return_hours=None) -> bool:
+    if not in_range(hour_of(o.depart_time), outbound_hours):
+        return False
+    if o.return_date and not in_range(hour_of(o.return_time), return_hours):
+        return False
     return True

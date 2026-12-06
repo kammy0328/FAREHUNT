@@ -1,4 +1,4 @@
-"""Runs one check of a watch (or the sale pages) and fires alerts."""
+"""Runs one check of a watch (or the sale pages / daily summary) and fires alerts."""
 from __future__ import annotations
 
 import datetime as dt
@@ -8,11 +8,16 @@ import time
 import traceback
 from typing import Callable
 
-from . import detector, notify
+from . import baggage, chart, detector, notify
 from .config import SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
 from .sources.base import Offer, SourceError, passes_time_filter
+
+SOURCE_NAMES = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
+FAULT_ID = "__fault__"
+FAULT_AFTER = 3          # consecutive failures before a fault alert
+FAULT_REPEAT_H = 24      # same fault re-alerted at most once a day
 
 
 def fmt(p) -> str:
@@ -23,6 +28,10 @@ def today() -> dt.date:
     return dt.date.today()
 
 
+def hours_txt(rng) -> str:
+    return f"{int(rng[0]):02d}~{int(rng[1]):02d}시" if rng else "상관없음"
+
+
 class Sources:
     """Thin wrapper so tests can swap in fakes."""
 
@@ -31,8 +40,8 @@ class Sources:
 
     def google(self, w, dep, ret):
         return google.search(self.s.get("serpapi_key"), w["origin"], w["destination"], dep, ret,
-                             w["adults"], w["nonstop_only"], w["outbound_after_hour"],
-                             w["return_after_hour"], self.s.get("currency"))
+                             w["adults"], w["nonstop_only"], w.get("outbound_hours"),
+                             w.get("return_hours"), self.s.get("currency"))
 
     def skyscanner(self, w, dep, ret, max_results=SKY_RESULTS_PER_SEARCH):
         return skyscanner.search(self.s.get("apify_token"), self.s.get("apify_actor"), w["origin"],
@@ -50,6 +59,14 @@ class Sources:
     def sale_lines(self, url, keywords):
         return sales.fetch_sale_lines(url, keywords)
 
+    def serp_left(self):
+        key = self.s.get("serpapi_key")
+        return google.account_info(key).get("total_searches_left") if key else None
+
+    def apify_usage(self):
+        tok = self.s.get("apify_token")
+        return skyscanner.monthly_usage_usd(tok) if tok else None
+
 
 class Engine:
     def __init__(self, settings: Settings, db: DB, sources: Sources | None = None,
@@ -59,45 +76,86 @@ class Engine:
         self.src = sources or Sources(settings)
         self.on_event = on_event or (lambda kind, data: None)
         self.icon_path = icon_path
+        self.fail_counts: dict[tuple[str, str], int] = {}
 
     # ------------------------------------------------------------------ helpers
     def _log(self, wid, level, msg):
         self.db.log(wid, level, msg)
         self.on_event("log", {"watch_id": wid, "level": level, "message": msg})
 
+    def _send(self, text, url=None, button="예약 페이지 열기"):
+        try:
+            notify.telegram_send(self.s.get("telegram_token"), self.s.get("telegram_chat_id"), text, url, button)
+            return True
+        except Exception as e:
+            self.db.log(None, "warn", f"텔레그램 전송 실패: {e}")
+            return False
+
+    def _fault(self, key: str, title: str, detail: str):
+        """Something keeps failing: tell the user (at most once a day per problem)."""
+        last = self.db.last_alert(FAULT_ID, key)
+        if last and time.time() - last["ts"] < FAULT_REPEAT_H * 3600:
+            return
+        text = f"⚠️ <b>FAREHUNT 문제 알림</b>\n{html.escape(title)}\n{html.escape(detail)}"
+        self.db.add_alert(FAULT_ID, key, "fault", None, title, text, None)
+        self.on_event("alert", {"watch_id": FAULT_ID, "tier": "fault", "title": title, "url": None})
+        self._send(text)
+        if self.s.get("toast", True):
+            try:
+                notify.toast(f"FAREHUNT 문제: {title}", detail, None, self.icon_path)
+            except Exception:
+                pass
+
+    def _track(self, w, src_key, ok, err=""):
+        k = (w["id"], src_key)
+        if ok:
+            self.fail_counts[k] = 0
+            return
+        n = self.fail_counts.get(k, 0) + 1
+        self.fail_counts[k] = n
+        if n == FAULT_AFTER or (n >= FAULT_AFTER and n % 10 == 0):
+            name = SOURCE_NAMES.get(src_key, "감시 전체")
+            self._fault(f"{w['id']}|{src_key}", f"{w['name']} · {name} {n}회 연속 실패", err[:300])
+
+    def _apply_bags(self, w, offers: list[Offer]):
+        if not w.get("include_bag"):
+            return
+        table = self.s.get("bag_fees") or baggage.DEFAULT_BAG_FEES
+        legs = 2 if any(o.return_date for o in offers) else 1
+        for o in offers:
+            if "base" in o.extra:
+                continue
+            fee, known = baggage.bag_total(o.extra.get("leg_airlines", []), o.airline,
+                                           2 if o.return_date else legs, w["adults"], table)
+            o.extra.update(base=o.price, bag=fee, bag_known=known)
+            o.price += fee
+
     def _collect(self, w, dep, ret) -> tuple[list[Offer], dict, list[str]]:
         offers, insights, errors = [], {}, []
         srcs = w.get("sources", {})
-        if srcs.get("google"):
+        oh, rh = w.get("outbound_hours"), w.get("return_hours")
+        for key in ("google", "skyscanner", "naver"):
+            if not srcs.get(key):
+                continue
             try:
-                o, insights = self.src.google(w, dep, ret)
-                offers += o
-            except SourceError as e:
-                errors.append(f"구글: {e}")
-        if srcs.get("skyscanner"):
-            try:
-                o = self.src.skyscanner(w, dep, ret)
-                o = [x for x in o if passes_time_filter(x, w["outbound_after_hour"], w["return_after_hour"])]
+                if key == "google":
+                    o, insights = self.src.google(w, dep, ret)
+                else:
+                    o = getattr(self.src, key)(w, dep, ret)
+                o = [x for x in o if passes_time_filter(x, oh, rh)]
                 if w["nonstop_only"]:
                     o = [x for x in o if not x.stops]
                 offers += o
+                self._track(w, key, True)
             except SourceError as e:
-                errors.append(f"스카이스캐너: {e}")
-        if srcs.get("naver"):
-            try:
-                o = self.src.naver(w, dep, ret)
-                if w["outbound_after_hour"] is not None or w["return_after_hour"] is not None or w["nonstop_only"]:
-                    for x in o:
-                        x.extra["unfiltered"] = True
-                offers += o
-            except SourceError as e:
-                errors.append(f"네이버: {e}")
+                errors.append(f"{SOURCE_NAMES[key]}: {e}")
+                self._track(w, key, False, str(e))
+        self._apply_bags(w, offers)
         return offers, insights, errors
 
     @staticmethod
     def _best(offers: list[Offer]) -> Offer | None:
-        usable = [o for o in offers if not o.extra.get("unfiltered")]
-        return min(usable, key=lambda o: o.price, default=None)
+        return min(offers, key=lambda o: o.price, default=None)
 
     @staticmethod
     def _per_source_min(offers):
@@ -106,6 +164,10 @@ class Engine:
             if o.source not in out or o.price < out[o.source].price:
                 out[o.source] = o
         return out
+
+    @staticmethod
+    def _key(w, base):
+        return base + ("|bag" if w.get("include_bag") else "")
 
     # ------------------------------------------------------------------ alerts
     def _fire(self, w, key, verdict: detector.Verdict, best: Offer, compare: dict[str, Offer],
@@ -116,13 +178,19 @@ class Engine:
         mega = verdict.tier == "mega"
         head = "🔥 역대급 특가" if mega else "💸 특가"
         dates = best.depart_date + (f" ~ {best.return_date}" if best.return_date else " (편도)")
+        bag_note = ""
+        if "bag" in best.extra:
+            est = "" if best.extra.get("bag_known") else " 추정"
+            bag_note = f"  (운임 {fmt(best.extra['base'])} + 수하물{est} {fmt(best.extra['bag'])})"
         lines = [
-            f"{head}",
+            head,
             f"<b>{html.escape(w['name'])}</b>",
             f"{w['origin']} → {w['destination']} · {dates} · 성인 {w['adults']}",
-            f"<b>{fmt(best.price)}</b>" + (f"  (기준 {fmt(verdict.baseline)})" if verdict.baseline else ""),
-            "근거: " + ", ".join(verdict.reasons),
+            f"<b>{fmt(best.price)}</b>{bag_note}",
         ]
+        if verdict.baseline:
+            lines.append(f"평소 {fmt(verdict.baseline)}")
+        lines.append("근거: " + ", ".join(verdict.reasons))
         info = " · ".join(x for x in [best.agent and f"판매처 {best.agent}", best.airline and f"항공사 {best.airline}"] if x)
         if info:
             lines.append(html.escape(info))
@@ -131,13 +199,8 @@ class Engine:
             if best.return_time:
                 t += f" / 귀국 {best.return_time.replace('T', ' ')[:16]}"
             lines.append(t)
-        names = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
         if len(compare) > 1:
-            lines.append("비교: " + " / ".join(
-                f"{names.get(k, k)} {fmt(v.price)}" + ("*" if v.extra.get("unfiltered") else "")
-                for k, v in compare.items()))
-            if any(v.extra.get("unfiltered") for v in compare.values()):
-                lines.append("* 시간·직항 조건 미적용 가격")
+            lines.append("비교: " + " / ".join(f"{SOURCE_NAMES.get(k, k)} {fmt(v.price)}" for k, v in compare.items()))
         lines += extra_lines or []
         text = "\n".join(lines)
         title = f"{'역대급 특가' if mega else '특가'} {fmt(best.price)} · {w['name']}"
@@ -145,10 +208,7 @@ class Engine:
 
         self.db.add_alert(w["id"], key, verdict.tier, best.price, title, text, best.url)
         self.on_event("alert", {"watch_id": w["id"], "tier": verdict.tier, "title": title, "url": best.url})
-        try:
-            notify.telegram_send(self.s.get("telegram_token"), self.s.get("telegram_chat_id"), text, best.url)
-        except Exception as e:
-            self._log(w["id"], "warn", f"텔레그램 전송 실패: {e}")
+        self._send(text, best.url)
         if self.s.get("toast", True):
             try:
                 notify.toast(title, plain, best.url, self.icon_path)
@@ -166,25 +226,26 @@ class Engine:
         if not pairs:
             return "확인할 날짜가 없어요 (모두 지났거나 비어 있음)"
         for dep, ret in ((p[0], p[1] if len(p) > 1 else "") for p in pairs):
-            key = f"{dep}|{ret}"
+            key = self._key(w, f"{dep}|{ret}")
             offers, insights, errors = self._collect(w, dep, ret)
             for e in errors:
-                self._log(w["id"], "warn", f"{key} {e}")
+                self._log(w["id"], "warn", f"{dep}~{ret} {e}")
             per = self._per_source_min(offers)
             for src, o in per.items():
                 self.db.add_obs(w["id"], key, src, o.price, dep, ret, o.url)
             best = self._best(offers)
             if not best:
-                summaries.append(f"{dep}~{ret or '편도'}: 결과 없음")
+                summaries.append(f"{dep}~{ret or '편도'}: 조건에 맞는 항공편 없음")
                 continue
             hist = self.db.history(w["id"], key, "best")
             allmin = self.db.all_time_min(w["id"], key, "best")
+            ins = insights if not w.get("include_bag") else None  # Google's price level is bag-less
             v = detector.evaluate(best.price, hist, allmin, w["deal_pct"], w["mega_pct"],
-                                  w.get("target_price") or 0, insights)
+                                  w.get("target_price") or 0, ins)
             self.db.add_obs(w["id"], key, "best", best.price, dep, ret, best.url, best.to_dict())
             fired = self._fire(w, key, v, best, per) if v.tier else False
             tag = f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]" if v.tier else ""
-            summaries.append(f"{dep}~{ret or '편도'}: {fmt(best.price)} ({best.source}){tag}")
+            summaries.append(f"{dep}~{ret or '편도'}: {fmt(best.price)} ({SOURCE_NAMES.get(best.source, best.source)}){tag}")
         return " | ".join(summaries)
 
     def _check_flex(self, w) -> str:
@@ -194,12 +255,17 @@ class Engine:
         if not w.get("sources", {}).get("skyscanner"):
             return "상시 감시는 스카이스캐너 소스가 켜져 있어야 해요"
         reset = not self.db.calendar(w["id"], "out")
-        for direction, o, d in (("out", w["origin"], w["destination"]), ("back", w["destination"], w["origin"])):
-            back_end = end + dt.timedelta(days=tmax) if direction == "back" else end
-            rows = self.src.calendar(w, o, d, start.isoformat(), back_end.isoformat(),
-                                     f"fh-{w['id']}-{direction}", reset)
-            for r in rows:
-                self.db.upsert_calendar(w["id"], direction, r["date"], r["price"], r.get("url"))
+        try:
+            for direction, o, d in (("out", w["origin"], w["destination"]), ("back", w["destination"], w["origin"])):
+                back_end = end + dt.timedelta(days=tmax) if direction == "back" else end
+                rows = self.src.calendar(w, o, d, start.isoformat(), back_end.isoformat(),
+                                         f"fh-{w['id']}-{direction}", reset)
+                for r in rows:
+                    self.db.upsert_calendar(w["id"], direction, r["date"], r["price"], r.get("url"))
+            self._track(w, "skyscanner", True)
+        except SourceError as e:
+            self._track(w, "skyscanner", False, str(e))
+            raise
         out = {k: v for k, v in self.db.calendar(w["id"], "out").items() if start.isoformat() <= k <= end.isoformat()}
         back = self.db.calendar(w["id"], "back")
         combos = []
@@ -217,37 +283,48 @@ class Engine:
             per_day_best.setdefault(d, total)
         window_med = statistics.median(per_day_best.values())
         total, d, r = combos[0]
-        key = "flex"
-        hist = self.db.history(w["id"], key, "best")
-        allmin = self.db.all_time_min(w["id"], key, "best")
+        key = self._key(w, "flex")
+        # calendar fares are bag-less one-ways; trend tracking uses them as-is (same basis every day)
+        hist = self.db.history(w["id"], key, "calendar")
+        allmin = self.db.all_time_min(w["id"], key, "calendar")
         v = detector.evaluate(total, hist, allmin, w["deal_pct"], w["mega_pct"],
-                              w.get("target_price") or 0, None, window_baseline=window_med)
-        self.db.add_obs(w["id"], key, "best", total, d, r, out[d].get("url"))
-        summary = f"최저 조합 {d}~{r} {fmt(total)} (기간 중앙값 {fmt(window_med)})"
-        if not v.tier:
+                              0, None, window_baseline=window_med)
+        self.db.add_obs(w["id"], key, "calendar", total, d, r, out[d].get("url"))
+        summary = f"최저 조합 {d}~{r} 편도 합계 {fmt(total)} (기간 중앙값 {fmt(window_med)})"
+        target = w.get("target_price") or 0
+        if not v.tier and not target:
             return summary
 
-        # confirm with a real round-trip search for those dates (applies time/nonstop filters)
-        cal_offer = Offer(source="skyscanner", price=total, depart_date=d, return_date=r,
-                          url=out[d].get("url") or "", agent="편도 2장 조합")
+        # confirm with a real round-trip search for those dates (time windows, nonstop, bags applied)
         offers, insights, errors = self._collect(w, d, r)
         for e in errors:
             self._log(w["id"], "warn", f"확인 검색 {e}")
         per = self._per_source_min(offers)
         rt = self._best(offers)
-        extra = [f"편도 2장 조합가 {fmt(total)} (가는 편 {fmt(out[d]['price'])} + 오는 편 {fmt(back[r]['price'])})"]
-        if rt and rt.price <= total * 1.05:
+        cal_offer = Offer(source="skyscanner", price=total, depart_date=d, return_date=r,
+                          url=out[d].get("url") or "", agent="편도 2장 조합")
+        extra = [f"편도 2장 조합가 {fmt(total)} (가는 편 {fmt(out[d]['price'])} + 오는 편 {fmt(back[r]['price'])}, 시간·수하물 조건 전)"]
+        if rt:
             best = rt
+            self.db.add_obs(w["id"], key, "best", rt.price, d, r, rt.url, rt.to_dict())
         else:
+            if w.get("include_bag"):
+                cal_offer.extra.update(base=total, bag=baggage.UNKNOWN_FEE * 2 * w["adults"], bag_known=False)
+                cal_offer.price = total + cal_offer.extra["bag"]
             best = cal_offer
             if back[r].get("url"):
                 extra.append(f"오는 편 검색: {back[r]['url']}")
-            if rt:
-                extra.append(f"왕복 실검색 최저 {fmt(rt.price)} (조건 적용)")
-            elif w["outbound_after_hour"] is not None or w["return_after_hour"] is not None:
-                extra.append("시간 조건에 맞는 왕복은 못 찾았어요")
+            extra.append(f"가는 편 {hours_txt(w.get('outbound_hours'))} · 오는 편 {hours_txt(w.get('return_hours'))} 조건에 맞는 왕복은 못 찾았어요")
+        if target and best.price <= target:
+            v.tier = "mega"
+            v.reasons.insert(0, f"목표가 {target:,.0f}원 이하")
+        if not v.tier:
+            return summary + f" · 확인 검색 {fmt(best.price)}"
+        # the baseline is on one-way calendar sums, not on the confirmed (bag-inclusive) round-trip price
+        v.reasons = [f"편도 최저가 조합이 {r}" if "중앙값" in r else r for r in v.reasons]
+        v.baseline = None
         fired = self._fire(w, key, v, best, per, extra)
-        return summary + f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
+        return summary + f" · 확인 {fmt(best.price)} [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
 
     # ------------------------------------------------------------------ public
     def check_watch(self, w: dict) -> str:
@@ -255,12 +332,15 @@ class Engine:
         try:
             msg = self._check_flex(w) if w["mode"] == "flex" else self._check_fixed(w)
             self._log(w["id"], "ok", msg)
+            self._track(w, "_run", True)
             return msg
         except SourceError as e:
             self._log(w["id"], "error", str(e))
+            self._track(w, "_run", False, str(e))
             return str(e)
         except Exception as e:
             self._log(w["id"], "error", f"오류: {e}\n{traceback.format_exc(limit=3)}")
+            self._track(w, "_run", False, str(e))
             return f"오류: {e}"
         finally:
             self.on_event("done", {"watch_id": w["id"]})
@@ -292,11 +372,7 @@ class Engine:
             title = f"새 특가 공지 · {page['name']}"
             self.db.add_alert("__sales__", url, "sale", None, title, text, url)
             self.on_event("alert", {"watch_id": "__sales__", "tier": "sale", "title": title, "url": url})
-            try:
-                notify.telegram_send(self.s.get("telegram_token"), self.s.get("telegram_chat_id"), text, url,
-                                     button="공지 페이지 열기")
-            except Exception as e:
-                self._log("__sales__", "warn", f"텔레그램 전송 실패: {e}")
+            self._send(text, url, "공지 페이지 열기")
             if self.s.get("toast", True):
                 try:
                     notify.toast(title, "\n".join(new[:3]), url, self.icon_path)
@@ -305,3 +381,81 @@ class Engine:
         msg = f"특가 페이지 확인 완료, 새 공지 {found}건"
         self._log("__sales__", "ok", msg)
         return msg
+
+    # ------------------------------------------------------------------ daily summary
+    def _watch_line(self, w) -> tuple[str, str | None]:
+        """One summary block for a watch + the URL of its current best."""
+        now = time.time()
+        src = "calendar" if w["mode"] == "flex" else "best"
+        rows = [r for r in self.db.latest(w["id"], 400) if r["source"] == src
+                and r["key"].endswith("|bag") == bool(w.get("include_bag"))]
+        logs = [l for l in self.db.recent_logs(400) if l["watch_id"] == w["id"]]
+        status = ""
+        if logs and logs[0]["level"] == "error":
+            status = f"\n   ⚠️ 마지막 확인 실패: {html.escape(logs[0]['message'].splitlines()[0][:80])}"
+        if not rows:
+            return f"• <b>{html.escape(w['name'])}</b>\n   아직 가격 기록 없음{status}", None
+        latest_by_key = {}
+        for r in rows:  # rows are newest first
+            latest_by_key.setdefault(r["key"], r)
+        cur = min(latest_by_key.values(), key=lambda r: r["price"])
+        day_ago = [r for r in rows if r["key"] == cur["key"] and now - 36 * 3600 <= r["ts"] <= now - 12 * 3600]
+        low30 = self.db.history(w["id"], cur["key"], src, days=30)
+        low = min((r["price"] for r in low30), default=cur["price"])
+        diff = ""
+        if day_ago:
+            dlt = cur["price"] - day_ago[0]["price"]
+            diff = " (어제와 같음)" if abs(dlt) < 1 else f" ({'▲' if dlt > 0 else '▼'}{abs(dlt):,.0f})"
+        dates = f"{cur['depart']}~{cur['ret']}" if cur["ret"] else (cur["depart"] or "")
+        low_txt = " · 30일 최저 갱신!" if cur["price"] <= low else f" · 30일 최저 {fmt(low)}"
+        kind = " (편도 2장 합계, 수하물 제외)" if src == "calendar" else ""
+        return (f"• <b>{html.escape(w['name'])}</b>\n   {fmt(cur['price'])}{kind}{diff} · {dates}{low_txt}{status}",
+                cur.get("url"))
+
+    def daily_summary(self) -> str:
+        ws = [w for w in self.s.watches() if w.get("enabled")]
+        lines = [f"☀️ <b>FAREHUNT 아침 요약</b> · {dt.date.today():%m/%d}"]
+        for w in ws:
+            lines.append(self._watch_line(w)[0])
+        if not ws:
+            lines.append("켜진 감시가 없어요")
+        usage = []
+        try:
+            left = self.src.serp_left()
+            if left is not None:
+                usage.append(f"구글 남은 검색 {left}회")
+                if left < 25:
+                    self._fault("serp_quota", "구글(SerpApi) 무료 검색이 거의 다 떨어졌어요",
+                                f"남은 횟수 {left}회. 구글 확인 주기를 늘리거나 다음 달까지 꺼두세요.")
+        except Exception as e:
+            usage.append("구글 사용량 확인 실패")
+            self._fault("serp_key", "구글(SerpApi) 키 확인 실패", str(e)[:200])
+        try:
+            used = self.src.apify_usage()
+            if used is not None:
+                usage.append(f"Apify 이번 달 ${used:.2f}/$5")
+                if used > 4.5:
+                    self._fault("apify_quota", "Apify 무료 사용량($5)을 거의 다 썼어요",
+                                f"이번 달 ${used:.2f} 사용. 넘으면 유료 청구될 수 있어요.")
+        except Exception as e:
+            usage.append("Apify 사용량 확인 실패")
+            self._fault("apify_key", "Apify 토큰 확인 실패", str(e)[:200])
+        alerts = [a for a in self.db.recent_alerts(50) if time.time() - a["ts"] < 86400 and a["tier"] in ("deal", "mega")]
+        if alerts:
+            lines.append(f"\n지난 24시간 특가 알림 {len(alerts)}건")
+        if usage:
+            lines.append("\n" + " · ".join(usage))
+        text = "\n".join(lines)
+        self._send(text)
+        token, chat = self.s.get("telegram_token"), self.s.get("telegram_chat_id")
+        for w in ws[:4]:
+            series = chart.watch_series(self.db, w)
+            if not series:
+                continue
+            img = chart.render(series, w["name"], chart.subtitle(w))
+            try:
+                notify.telegram_photo(token, chat, chart.to_png(img), w["name"])
+            except Exception as e:
+                self.db.log(None, "warn", f"그래프 전송 실패: {e}")
+        self.db.log("__summary__", "ok", "아침 요약 전송")
+        return text

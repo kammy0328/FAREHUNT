@@ -190,17 +190,28 @@ class WatchEditor(ctk.CTkToplevel):
         label(g, "성인", 12).grid(row=0, column=0, sticky="w")
         self.e_adults = entry(g, w["adults"], 50)
         self.e_adults.grid(row=0, column=1, padx=(6, 18))
-        label(g, "가는 편", 12).grid(row=0, column=2, sticky="w")
-        self.e_oh = entry(g, w["outbound_after_hour"] if w["outbound_after_hour"] is not None else "", 50, "-")
-        self.e_oh.grid(row=0, column=3, padx=6)
-        label(g, "시 이후", 12).grid(row=0, column=4, sticky="w", padx=(0, 18))
-        label(g, "오는 편", 12).grid(row=1, column=2, sticky="w", pady=(6, 0))
-        self.e_rh = entry(g, w["return_after_hour"] if w["return_after_hour"] is not None else "", 50, "-")
-        self.e_rh.grid(row=1, column=3, padx=6, pady=(6, 0))
-        label(g, "시 이후", 12).grid(row=1, column=4, sticky="w", pady=(6, 0))
+        oh, rh = w.get("outbound_hours") or ["", ""], w.get("return_hours") or ["", ""]
+        label(g, "가는 편 출발", 12).grid(row=0, column=2, sticky="w")
+        self.e_oh1 = entry(g, oh[0], 44, "-")
+        self.e_oh1.grid(row=0, column=3, padx=(6, 2))
+        label(g, "~", 12).grid(row=0, column=4)
+        self.e_oh2 = entry(g, oh[1], 44, "-")
+        self.e_oh2.grid(row=0, column=5, padx=(2, 4))
+        label(g, "시", 12).grid(row=0, column=6, sticky="w")
+        label(g, "오는 편 출발", 12).grid(row=1, column=2, sticky="w", pady=(6, 0))
+        self.e_rh1 = entry(g, rh[0], 44, "-")
+        self.e_rh1.grid(row=1, column=3, padx=(6, 2), pady=(6, 0))
+        label(g, "~", 12).grid(row=1, column=4, pady=(6, 0))
+        self.e_rh2 = entry(g, rh[1], 44, "-")
+        self.e_rh2.grid(row=1, column=5, padx=(2, 4), pady=(6, 0))
+        label(g, "시", 12).grid(row=1, column=6, sticky="w", pady=(6, 0))
         self.v_nonstop = ctk.BooleanVar(value=w["nonstop_only"])
         ctk.CTkCheckBox(g, text="직항만", variable=self.v_nonstop, font=font(12), fg_color=ACCENT,
                         hover_color=ACCENT_HI).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.v_bag = ctk.BooleanVar(value=w.get("include_bag", True))
+        ctk.CTkCheckBox(f, text="위탁수하물 1개 포함 가격으로 비교 (요금표는 설정에서 수정)", variable=self.v_bag,
+                        font=font(12), fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(8, 0))
+        label(f, "시간은 비워두면 상관없음. 예: 가는 편 9~16 → 09:00~16:59 출발", 11, MUTED).pack(anchor="w", pady=(4, 0))
 
         f = ctk.CTkFrame(body, fg_color="transparent")
         f.pack(fill="x", pady=6)
@@ -227,7 +238,7 @@ class WatchEditor(ctk.CTkToplevel):
         src = w.get("sources", {})
         self.v_src = {}
         for i, (k, t) in enumerate([("skyscanner", "스카이스캐너 (트립닷컴·익스피디아 등 포함)"),
-                                     ("google", "구글 항공편"), ("naver", "네이버 항공권 (베타)")]):
+                                     ("google", "구글 항공편"), ("naver", "네이버 항공권 (국내 여행사 포함, 조회에 1분 정도)")]):
             v = ctk.BooleanVar(value=bool(src.get(k)))
             v.trace_add("write", lambda *_: self._update_cost())
             self.v_src[k] = v
@@ -298,8 +309,14 @@ class WatchEditor(ctk.CTkToplevel):
         w["flex_trip_min"] = num(self.e_tmin, default=3)
         w["flex_trip_max"] = num(self.e_tmax, default=6)
         w["adults"] = num(self.e_adults, default=1)
-        w["outbound_after_hour"] = num(self.e_oh, allow_blank=True)
-        w["return_after_hour"] = num(self.e_rh, allow_blank=True)
+        def rng(a, b):
+            x, y = num(a, allow_blank=True), num(b, allow_blank=True)
+            if x is None and y is None:
+                return None
+            return [0 if x is None else x, 23 if y is None else y]
+        w["outbound_hours"] = rng(self.e_oh1, self.e_oh2)
+        w["return_hours"] = rng(self.e_rh1, self.e_rh2)
+        w["include_bag"] = self.v_bag.get()
         w["nonstop_only"] = self.v_nonstop.get()
         w["deal_pct"] = num(self.e_deal, float, default=15)
         w["mega_pct"] = num(self.e_mega, float, default=30)
@@ -328,8 +345,8 @@ class WatchEditor(ctk.CTkToplevel):
                 raise ValueError("날짜를 하나 이상 입력해 주세요")
             if w["flex_trip_min"] > w["flex_trip_max"]:
                 raise ValueError("여행 일수 범위를 확인해 주세요")
-            for h in (w["outbound_after_hour"], w["return_after_hour"]):
-                if h is not None and not 0 <= h <= 23:
+            for h in [*(w["outbound_hours"] or []), *(w["return_hours"] or [])]:
+                if not 0 <= h <= 23:
                     raise ValueError("시간은 0~23 사이로 입력해 주세요")
             if not any(w["sources"].values()):
                 raise ValueError("조회 사이트를 하나 이상 켜 주세요")
@@ -345,6 +362,26 @@ class WatchEditor(ctk.CTkToplevel):
         self.app.s.upsert_watch(w)
         self.app.refresh_all()
         self.destroy()
+
+
+class ChartWindow(ctk.CTkToplevel):
+    def __init__(self, app, w):
+        super().__init__(app)
+        from PIL import Image
+        from . import chart
+        self.title(f"가격 추이 · {w['name']}")
+        self.configure(fg_color=BG)
+        self.transient(app)
+        img = chart.render(chart.watch_series(app.db, w), w["name"], chart.subtitle(w))
+        cimg = ctk.CTkImage(light_image=img, dark_image=img, size=(960, 440))
+        ctk.CTkLabel(self, image=cimg, text="").pack(padx=12, pady=12)
+        self._img = cimg
+        rows = [r for r in app.db.latest(w["id"], 12) if r["source"] in ("google", "skyscanner", "naver")]
+        if rows:
+            names = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
+            txt = "최근 사이트별 최저가  " + "  ·  ".join(
+                f"{names[r['source']]} {fmt(r['price'])}" for r in sorted({r['source']: r for r in reversed(rows)}.values(), key=lambda r: r['price']))
+            label(self, txt, 12, MUTED).pack(anchor="w", padx=18, pady=(0, 14))
 
 
 # ====================================================================== pages
@@ -401,15 +438,24 @@ class WatchesPage(ctk.CTkFrame):
         sw.pack(side="left")
         label(top, w["name"], 15, weight="bold").pack(side="left", padx=(4, 10))
         mode = "상시" if w["mode"] == "flex" else "날짜 지정"
-        label(top, f"{w['origin']} → {w['destination']} · {mode} · {w['interval_hours']:g}시간마다", 12, MUTED).pack(side="left")
+        cond = []
+        if w.get("outbound_hours"):
+            cond.append(f"가는 편 {w['outbound_hours'][0]}~{w['outbound_hours'][1]}시")
+        if w.get("return_hours"):
+            cond.append(f"오는 편 {w['return_hours'][0]}~{w['return_hours'][1]}시")
+        if w.get("include_bag"):
+            cond.append("수하물 포함")
+        extra = (" · " + " · ".join(cond)) if cond else ""
+        label(top, f"{w['origin']} → {w['destination']} · {mode} · {w['interval_hours']:g}시간마다{extra}", 12, MUTED).pack(side="left")
 
-        best = db.latest_best(w["id"])
+        best = db.latest_best(w["id"], "calendar" if w["mode"] == "flex" else "best")
         mid = ctk.CTkFrame(c, fg_color="transparent")
         mid.pack(fill="x", padx=16, pady=2)
         if best:
             label(mid, fmt(best["price"]), 20, ACCENT if running else TEXT, "bold").pack(side="left")
             dates = f"{best['depart']} ~ {best['ret']}" if best["ret"] else (best["depart"] or "")
-            label(mid, f"  {dates} · {ago(best['ts'])}", 12, MUTED).pack(side="left")
+            kind = " · 편도 2장 합계" if w["mode"] == "flex" else ""
+            label(mid, f"  {dates}{kind} · {ago(best['ts'])}", 12, MUTED).pack(side="left")
         else:
             label(mid, "아직 확인 전", 14, MUTED).pack(side="left")
         if running:
@@ -428,6 +474,7 @@ class WatchesPage(ctk.CTkFrame):
         bar.pack(fill="x", padx=12, pady=(8, 12))
         Btn(bar, "지금 확인", lambda: self._run(w)).pack(side="left", padx=4)
         Btn(bar, "편집", lambda: WatchEditor(self.app, w)).pack(side="left", padx=4)
+        Btn(bar, "가격 추이", lambda: ChartWindow(self.app, w)).pack(side="left", padx=4)
         if best and best.get("url"):
             Btn(bar, "최근 최저가 열기", lambda: webbrowser.open(best["url"]), width=130).pack(side="left", padx=4)
         Btn(bar, "삭제", lambda: self._delete(w), "danger", width=60).pack(side="right", padx=4)
@@ -614,6 +661,27 @@ class SettingsPage(ctk.CTkFrame):
              lambda f: Btn(f, "Chat ID 찾기", self._find_chat, width=110),
              lambda f: Btn(f, "테스트 전송", self._test_tg, width=100))
 
+        c = section("아침 요약 · 문제 알림", "매일 정한 시각에 감시별 현재 최저가, 어제 대비 변화, 가격 그래프, API 사용량을 텔레그램으로 보내요. "
+                    "같은 소스가 3번 연속 실패하거나 키·사용량 문제가 생기면 바로 알려드려요. 앱이 꺼져 있으면 요약이 오지 않으니 그것도 신호예요.")
+        f = ctk.CTkFrame(c, fg_color="transparent")
+        f.pack(fill="x", padx=16, pady=(0, 12))
+        self.v_sum = ctk.BooleanVar(value=s.get("summary_enabled", True))
+        ctk.CTkCheckBox(f, text="매일 아침 요약 받기", variable=self.v_sum, font=font(12), fg_color=ACCENT,
+                        hover_color=ACCENT_HI).pack(side="left")
+        self.e_sum_h = entry(f, s.get("summary_hour", 9), 50)
+        self.e_sum_h.pack(side="left", padx=(16, 6))
+        label(f, "시", 12).pack(side="left")
+        Btn(f, "지금 요약 보내기", lambda: (app.sched.run_now("__summary__"), self._msg("요약을 보내는 중이에요")),
+            width=130).pack(side="left", padx=12)
+
+        c = section("위탁수하물 요금표", "1인·편도·첫 번째 위탁수하물 사전 구매 요금(원). 0이면 운임에 포함. 2026년 가을 일본 노선 기준이라 "
+                    "가끔 항공사 홈페이지에서 확인해 고쳐주세요. 목록에 없는 항공사는 40,000원으로 추정해요.")
+        from .baggage import table_to_text
+        self.t_bag = ctk.CTkTextbox(c, height=170, fg_color=PANEL, border_color=LINE, border_width=1,
+                                    font=font(12), text_color=TEXT)
+        self.t_bag.pack(fill="x", padx=16, pady=(0, 14))
+        self.t_bag.insert("1.0", table_to_text(s.get("bag_fees") or []))
+
         c = section("앱", f"버전 {VERSION} · 데이터 위치 {DB_PATH.parent}")
         self.v_toast = ctk.BooleanVar(value=s.get("toast", True))
         self.v_auto = ctk.BooleanVar(value=autostart_enabled())
@@ -640,6 +708,17 @@ class SettingsPage(ctk.CTkFrame):
         s.set("telegram_token", self.e_tg.get().strip())
         s.set("telegram_chat_id", self.e_chat.get().strip())
         s.set("toast", self.v_toast.get())
+        s.set("summary_enabled", self.v_sum.get())
+        try:
+            s.set("summary_hour", min(max(int(self.e_sum_h.get()), 0), 23))
+        except ValueError:
+            pass
+        from .baggage import text_to_table
+        try:
+            s.set("bag_fees", text_to_table(self.t_bag.get("1.0", "end"), s.get("bag_fees") or []))
+        except ValueError as e:
+            self._msg(str(e), BAD)
+            return
         s.set("start_minimized", self.v_min.get())
         try:
             set_autostart(self.v_auto.get())

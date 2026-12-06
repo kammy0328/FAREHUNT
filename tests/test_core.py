@@ -55,9 +55,10 @@ def test_should_alert_dedup():
 
 # ---------------------------------------------------------------- sources
 def test_google_parse_and_params():
-    p = google.build_params("k", "OSA", "SEL", "2027-02-07", "2027-02-11", return_after=17)
+    p = google.build_params("k", "OSA", "SEL", "2027-02-07", "2027-02-11",
+                            outbound_hours=[9, 16], return_hours=[17, 23])
     assert p["departure_id"] == "KIX,ITM" and p["arrival_id"] == "ICN,GMP"
-    assert p["type"] == 1 and p["return_times"] == "17,23"
+    assert p["type"] == 1 and p["outbound_times"] == "9,16" and p["return_times"] == "17,23"
     data = {
         "search_metadata": {"google_flights_url": "https://g/x"},
         "best_flights": [{"price": 180000, "flights": [
@@ -82,8 +83,9 @@ def test_skyscanner_parse():
              {"type": "summary"}]
     offers = skyscanner.parse_flights(items, "2027-02-07", "2027-02-11")
     assert len(offers) == 1 and offers[0].agent == "Trip.com" and offers[0].airline == "Peach"
-    assert passes_time_filter(offers[0], None, 17)
-    assert not passes_time_filter(offers[0], None, 20)
+    assert passes_time_filter(offers[0], None, [17, 23])
+    assert not passes_time_filter(offers[0], None, [20, 23])
+    assert not passes_time_filter(offers[0], [10, 16], None)   # departs 09:00
     cal = skyscanner.parse_calendar([{"type": "price-day", "date": "2027-02-07", "price": 60000, "searchUrl": "u"}])
     assert cal == [{"date": "2027-02-07", "price": 60000.0, "url": "u", "level": None}]
     p = skyscanner.calendar_payload("OSA", "SEL", "2027-01-01", "2027-03-01", monitor_name="m", reset=True)
@@ -94,7 +96,15 @@ def test_naver_helpers():
     assert naver.build_url("OSA", "SEL", "2027-02-07", "2027-02-11") == \
         "https://flight.naver.com/flights/international/OSA-SEL-20270207/SEL-OSA-20270211?adult=1&fareType=Y"
     assert "domestic" in naver.build_url("GMP", "CJU", "2027-02-07")
-    assert naver.extract_min_price(["왕복 152,300원~", "필터 3,000원", "189,000 원"]) == 152300
+    import pathlib
+    text = (pathlib.Path(__file__).parent / "naver_sample.txt").read_text()
+    offers = naver.parse_cards(text, "2027-02-07", "2027-02-11", "u")
+    assert len(offers) > 50
+    cheapest = min(offers, key=lambda o: o.price)
+    assert cheapest.price == 274070 and cheapest.airline == "피치항공"
+    assert cheapest.depart_time == "2027-02-07 07:40" and cheapest.return_time == "2027-02-11 21:00"
+    mixed = [o for o in offers if "," in o.airline]
+    assert mixed and all(len(o.extra["leg_airlines"]) == 2 for o in mixed)
 
 
 def test_sales_lines():
@@ -132,6 +142,12 @@ class FakeSources:
     def sale_lines(self, url, kws):
         return list(self.sale)
 
+    def serp_left(self):
+        return 200
+
+    def apify_usage(self):
+        return 1.2
+
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
@@ -158,7 +174,7 @@ def test_fixed_mode_alerts_once(env):
     s, db, fake, eng, sent, opened = env
     dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
     ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
-    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ret]], return_after_hour=17)
+    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ret]], return_hours=[17, 23], include_bag=False)
     key = f"{dep}|{ret}"
     seed_history(db, w["id"], key, 200000)
     fake.g_price, fake.s_price = 205000, 120000       # skyscanner way cheaper -> mega
@@ -175,10 +191,10 @@ def test_fixed_mode_time_filter(env):
     s, db, fake, eng, sent, opened = env
     dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
     ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
-    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], return_after_hour=19,
+    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], return_hours=[19, 23],
                   sources={"google": False, "skyscanner": True, "naver": False})
     msg = eng.check_watch(w)                             # sky offer returns 18:00 -> filtered out
-    assert "결과 없음" in msg
+    assert "항공편 없음" in msg
 
 
 def test_flex_mode(env):
@@ -191,7 +207,7 @@ def test_flex_mode(env):
     cheap = (t + dt.timedelta(days=20)).isoformat()
     fake.cal_out[cheap] = 30000                          # one crazy-cheap outbound day
     fake.s_price = 125000                                # confirmed round trip
-    w = new_watch(mode="flex", flex_days_ahead=30, flex_trip_min=3, flex_trip_max=5,
+    w = new_watch(mode="flex", flex_days_ahead=30, flex_trip_min=3, flex_trip_max=5, include_bag=False,
                   deal_pct=20, mega_pct=30, sources={"google": False, "skyscanner": True, "naver": False})
     msg = eng.check_watch(w)
     assert cheap in msg and "역대급" in msg
@@ -220,3 +236,110 @@ def test_sales(env):
     assert "1건" in msg and len(sent) == 1               # one new line on the enabled default page
     eng.check_sales()
     assert len(sent) == 1                                # nothing new -> silent
+
+
+def test_baggage_fees():
+    from farehunt import baggage
+    t = baggage.DEFAULT_BAG_FEES
+    assert baggage.fee_for("피치항공", t) == (40000, True)
+    assert baggage.fee_for("대한항공", t) == (0, True)
+    assert baggage.fee_for("티웨이항공", t)[0] == 40000
+    assert baggage.fee_for("Asiana Airlines", t) == (0, True)
+    assert baggage.fee_for("모르는항공", t) == (baggage.UNKNOWN_FEE, False)
+    # mixed itinerary: Korean Air out, Jeju Air back
+    assert baggage.bag_total(["대한항공", "제주항공"], "", 2, 1, t) == (40000, True)
+    # only outbound airline known -> assume same airline back
+    assert baggage.bag_total([], "피치항공", 2, 2, t) == (160000, True)
+    txt = baggage.table_to_text(t)
+    assert baggage.text_to_table(txt, t)[0]["aliases"] == t[0]["aliases"]
+    with pytest.raises(ValueError):
+        baggage.text_to_table("피치항공 = 사만원", t)
+
+
+def test_bag_changes_winner(env):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], include_bag=True)
+    fake.google = lambda w, d, r: ([Offer("google", 300000, d, r, airline="대한항공", url="g")], {})
+    fake.skyscanner = lambda w, d, r: [Offer("skyscanner", 270000, d, r, airline="피치항공", url="s",
+                                             extra={"leg_airlines": ["피치항공", "피치항공"]})]
+    msg = eng.check_watch(w)
+    # Peach is cheaper on fare, but +40,000 x 2 legs of bags makes Korean Air (bag included) the winner
+    assert "300,000원 (구글)" in msg
+    rows = db.latest(w["id"], 10)
+    best = [r for r in rows if r["source"] == "best"][0]
+    sky = [r for r in rows if r["source"] == "skyscanner"][0]
+    assert best["key"].endswith("|bag") and best["price"] == 300000 and sky["price"] == 350000
+
+
+def test_time_range_overnight():
+    from farehunt.sources.base import in_range
+    assert in_range(23, [22, 2]) and in_range(1, [22, 2]) and not in_range(12, [22, 2])
+    assert in_range(None, [9, 16]) and in_range(5, None)
+
+
+def test_fault_alert_after_three_failures(env):
+    from farehunt.sources.base import SourceError
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    w = new_watch(name="고장", mode="fixed", date_pairs=[[dep, ""]],
+                  sources={"google": True, "skyscanner": False, "naver": False})
+
+    def boom(*a, **k):
+        raise SourceError("SerpApi: Invalid API key")
+    fake.google = boom
+    for _ in range(2):
+        eng.check_watch(w)
+    assert not any("문제 알림" in m[2] for m in sent)
+    eng.check_watch(w)
+    faults = [m for m in sent if "문제 알림" in m[2]]
+    assert len(faults) == 1 and "3회 연속" in faults[0][2]
+    for _ in range(3):
+        eng.check_watch(w)
+    assert len([m for m in sent if "문제 알림" in m[2]]) == 1   # not repeated within a day
+
+
+def test_daily_summary(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    photos = []
+    monkeypatch.setattr(notify, "telegram_photo", lambda *a, **k: photos.append(a))
+    w = s.watches()[1]
+    now = time.time()
+    key = f"{w['date_pairs'][0][0]}|{w['date_pairs'][0][1]}|bag"
+    for i, p in enumerate([330000, 320000, 310000]):
+        db.add_obs(w["id"], key, "best", p, w["date_pairs"][0][0], w["date_pairs"][0][1], "u", ts=now - (2 - i) * 86400)
+    text = eng.daily_summary()
+    assert "아침 요약" in text and "310,000원" in text and "▼10,000" in text and "30일 최저 갱신" in text
+    assert "구글 남은 검색 200회" in text and "$1.20" in text
+    assert len(photos) == 1
+
+
+def test_summary_due(tmp_path):
+    from farehunt.scheduler import Scheduler, SUMMARY_ID
+    s = Settings(tmp_path / "s.json")
+    db = DB(tmp_path / "h.db")
+    sc = Scheduler(s, db, None)
+    s.set("summary_hour", 9)
+    t8 = time.mktime((2027, 1, 5, 8, 0, 0, 0, 0, -1))
+    t10 = time.mktime((2027, 1, 5, 10, 0, 0, 0, 0, -1))
+    assert not sc.summary_due(t8) and sc.summary_due(t10)
+    db._exec("INSERT INTO runs(watch_id,ts,level,message) VALUES (?,?,?,?)", (SUMMARY_ID, t10, "ok", "x"))
+    assert not sc.summary_due(t10 + 3600)
+
+
+def test_chart_renders(tmp_path):
+    from farehunt import chart
+    t = dt.date.today()
+    img = chart.render({"a": [(t - dt.timedelta(days=2), 300000), (t, 280000)]}, "제목", "부제")
+    assert img.size == (1920, 880)
+    assert chart.render({}, "빈 그래프").size == (1920, 880)
+
+
+def test_settings_migration(tmp_path):
+    import json
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"watches": [dict(new_watch(), outbound_after_hour=9, return_after_hour=17)]}))
+    w = Settings(p).watches()[0]
+    assert w["outbound_hours"] == [9, 23] and w["return_hours"] == [17, 23]
+    assert "return_after_hour" not in w

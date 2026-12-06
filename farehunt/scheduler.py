@@ -10,6 +10,7 @@ from .db import DB
 from .engine import Engine
 
 SALES_ID = "__sales__"
+SUMMARY_ID = "__summary__"
 
 
 class Scheduler(threading.Thread):
@@ -31,11 +32,26 @@ class Scheduler(threading.Thread):
     def due(self, last_ts: float | None, hours: float) -> bool:
         return last_ts is None or time.time() - last_ts >= hours * 3600
 
+    def summary_due(self, now=None) -> bool:
+        if not self.s.get("summary_enabled", True):
+            return False
+        now = now or time.time()
+        lt = time.localtime(now)
+        if lt.tm_hour < int(self.s.get("summary_hour", 9)):
+            return False
+        last = self.db.last_run(SUMMARY_ID)
+        return last is None or time.localtime(last)[:3] != lt[:3]
+
     def _run(self, wid: str):
         self.running_id = wid
         try:
             if wid == SALES_ID:
                 self.engine.check_sales()
+            elif wid == SUMMARY_ID:
+                try:
+                    self.engine.daily_summary()
+                except Exception as e:
+                    self.db.log(SUMMARY_ID, "error", f"아침 요약 실패: {e}")
             else:
                 w = next((x for x in self.s.watches() if x["id"] == wid), None)
                 if w:
@@ -55,6 +71,8 @@ class Scheduler(threading.Thread):
                             break
                         if w.get("enabled") and self.due(self.db.last_run(w["id"]), float(w["interval_hours"])):
                             self._run(w["id"])
+                    if self.summary_due():
+                        self._run(SUMMARY_ID)
                     if self.s.get("sale_pages") and self.due(self.db.last_run(SALES_ID),
                                                              float(self.s.get("sale_interval_hours", 3))):
                         self._run(SALES_ID)

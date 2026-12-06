@@ -1,18 +1,21 @@
-"""Naver Flights (flight.naver.com) via headless Microsoft Edge. BETA.
+"""Naver Flights (flight.naver.com) via a hidden browser window.
 
-Naver has no public API, so this opens the results page in a hidden Edge window and reads
-the lowest price shown. Covers Korean OTAs (인터파크, 마이리얼트립, 하나투어 ...).
-If the page layout changes or a bot check appears, it fails softly and the other sources keep working.
+Naver has no public API, so this opens the normal results page in headless Microsoft Edge
+(falls back to Chrome) and reads the itinerary cards from the rendered page text.
+Covers Korean OTAs (인터파크, 마이리얼트립, 하나투어 ...). Only "모든 결제수단" prices are used,
+card-only discounted prices are ignored.
 """
 from __future__ import annotations
 
 import re
 import time
 
-from .base import Offer, SourceError
+from .base import Offer, SourceError, UA
 
 KOREAN_AIRPORTS = {"SEL", "ICN", "GMP", "PUS", "CJU", "TAE", "CJJ", "KWJ", "RSU", "USN", "MWX", "YNY", "KUV", "WJU", "HIN", "KPO"}
-PRICE_RE = re.compile(r"(\d{1,3}(?:,\d{3})+)\s*원")
+TIME_AP = re.compile(r"^(\d{2}):(\d{2})([A-Z]{3})$")
+PRICE = re.compile(r"^[\d,]{4,}$")
+ALL_PAYMENT = "모든 결제수단"
 
 
 def build_url(origin, dest, depart, ret="", adults=1):
@@ -24,57 +27,128 @@ def build_url(origin, dest, depart, ret="", adults=1):
     return f"https://flight.naver.com/flights/{kind}/{seg}?adult={int(adults)}&fareType=Y"
 
 
-def extract_min_price(texts, floor=10000):
-    prices = []
-    for t in texts:
-        for m in PRICE_RE.finditer(t or ""):
-            v = int(m.group(1).replace(",", ""))
-            if v >= floor:
-                prices.append(v)
-    return min(prices) if prices else None
+def _leg(dep_line, arr_line, dur_line, date):
+    a, b = TIME_AP.match(dep_line), TIME_AP.match(arr_line)
+    if not a or not b:
+        return None
+    stops = 0 if "직항" in dur_line else (int(m.group(1)) if (m := re.search(r"(\d+)회", dur_line)) else 1)
+    return {"time": f"{date} {a.group(1)}:{a.group(2)}", "from": a.group(3), "to": b.group(3), "stops": stops}
 
 
-def search(origin, dest, depart, ret="", adults=1, wait=45):
+BADGE = re.compile(r"^(CO2|최저가|추천|특가|인기|단독|\+\d|좌석|잔여|마감)")
+BOUNDARY = ("원~", "로그인 후 특가확인")
+
+
+def parse_cards(text: str, depart: str, ret: str = "", url: str = "") -> list[Offer]:
+    """Parse rendered result text into offers.
+
+    A card is the run of lines between the previous card's "원~"/"로그인 후 특가확인" and
+    "성인/... / 왕복 / 274,070 / 원~". Inside: airline name lines, then per leg
+    "07:40KIX" "09:45ICN" "직항, 02시간 05분" (mixed-airline cards repeat the airline before the return leg).
+    """
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    trip_word = "왕복" if ret else "편도"
+    n_legs = 2 if ret else 1
+    seen, out = set(), []
+    for i, ln in enumerate(lines):
+        if ln != trip_word or i + 2 >= len(lines) or not PRICE.match(lines[i + 1]) or not lines[i + 2].startswith("원"):
+            continue
+        pay = lines[i - 1] if i else ""
+        if not pay.startswith("성인") or ALL_PAYMENT not in pay:
+            continue
+        j = i - 2
+        while j >= 0 and lines[j] not in BOUNDARY and i - j < 40:
+            j -= 1
+        card = lines[j + 1:i - 1]
+        legs, k = [], 0
+        while k < len(card):
+            c = card[k]
+            if TIME_AP.match(c) and k + 2 < len(card) and TIME_AP.match(card[k + 1]):
+                leg = _leg(c, card[k + 1], card[k + 2], depart if not legs else ret)
+                if leg:
+                    b = k - 1
+                    while b >= 0 and (BADGE.match(card[b]) or TIME_AP.match(card[b])):
+                        b -= 1
+                    prev = card[b] if b >= 0 else ""
+                    leg["airline"] = prev if prev and "시간" not in prev and len(prev) <= 30 else ""
+                    legs.append(leg)
+                k += 3
+                continue
+            k += 1
+        if len(legs) != n_legs:
+            continue
+        for a, b in zip(legs, legs[1:]):
+            b["airline"] = b["airline"] or a["airline"]
+        names = []
+        for leg in legs:
+            if leg["airline"] and leg["airline"] not in names:
+                names.append(leg["airline"])
+        price = float(lines[i + 1].replace(",", ""))
+        key = (tuple(l["time"] for l in legs), price, tuple(names))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Offer(
+            source="naver", price=price, depart_date=depart, return_date=ret or "",
+            airline=", ".join(names), depart_time=legs[0]["time"],
+            return_time=legs[1]["time"] if ret else "",
+            stops=sum(l["stops"] for l in legs), url=url, agent="네이버 항공권",
+            extra={"legs": legs, "leg_airlines": [l["airline"] for l in legs]},
+        ))
+    return out
+
+
+def _driver():
     try:
         from selenium import webdriver
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.edge.options import Options
     except ImportError as e:
         raise SourceError("selenium이 설치되어 있지 않아요") from e
+    errors = []
+    for kind in ("edge", "chrome"):
+        try:
+            if kind == "edge":
+                from selenium.webdriver.edge.options import Options
+                o = Options()
+            else:
+                from selenium.webdriver.chrome.options import Options
+                o = Options()
+            for a in ("--headless=new", "--window-size=1400,1000", "--disable-gpu", "--lang=ko-KR",
+                      "--no-sandbox", f"--user-agent={UA}"):
+                o.add_argument(a)
+            return webdriver.Edge(options=o) if kind == "edge" else webdriver.Chrome(options=o)
+        except Exception as e:
+            errors.append(f"{kind}: {str(e).splitlines()[0][:120]}")
+    raise SourceError("브라우저 실행 실패 (" + " / ".join(errors) + ")")
+
+
+def search(origin, dest, depart, ret="", adults=1, wait=60):
+    from selenium.webdriver.common.by import By
 
     url = build_url(origin, dest, depart, ret, adults)
-    opts = Options()
-    opts.add_argument("--headless=new")
-    opts.add_argument("--window-size=1400,1000")
-    opts.add_argument("--disable-gpu")
-    opts.add_argument("--lang=ko-KR")
-    try:
-        driver = webdriver.Edge(options=opts)
-    except Exception as e:  # driver download / Edge missing
-        raise SourceError(f"Edge 실행 실패: {e}") from e
+    driver = _driver()
     try:
         driver.get(url)
-        best, stable, last = None, 0, None
+        offers, last_n, stable = [], -1, 0
         deadline = time.time() + wait
+        text = ""
         while time.time() < deadline:
             time.sleep(3)
-            els = driver.find_elements(By.CSS_SELECTOR, "[class*='price'], [class*='Price'], [class*='fare']")
-            texts = [e.text for e in els[:400]]
-            p = extract_min_price(texts)
-            if p is None:
-                p = extract_min_price([driver.find_element(By.TAG_NAME, "body").text])
-            if p is not None:
-                stable = stable + 1 if p == last else 0
-                last = best = p
-                if stable >= 2:  # same lowest price on 3 polls in a row -> results finished loading
+            text = driver.find_element(By.TAG_NAME, "body").text
+            offers = parse_cards(text, depart, ret, url)
+            if offers and len(offers) == last_n:
+                stable += 1
+                if stable >= 2:  # same result count three polls in a row -> finished loading
                     break
-        body = driver.find_element(By.TAG_NAME, "body").text
-        if best is None:
-            if "자동입력" in body or "captcha" in body.lower():
+            else:
+                stable = 0
+            last_n = len(offers)
+        if not offers:
+            if "자동입력" in text or "captcha" in text.lower():
                 raise SourceError("네이버 봇 확인 화면이 떠서 건너뛰었어요")
+            if "검색 결과가 없" in text:
+                return []
             raise SourceError("네이버 결과에서 가격을 찾지 못했어요 (화면 구조 변경 가능)")
-        return [Offer(source="naver", price=float(best), depart_date=depart, return_date=ret or "",
-                      url=url, agent="네이버 항공권")]
+        return offers
     finally:
         try:
             driver.quit()

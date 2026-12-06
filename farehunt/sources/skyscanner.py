@@ -76,6 +76,10 @@ def parse_flights(items, depart, ret) -> list[Offer]:
         airlines = it.get("airlines")
         if isinstance(airlines, list):
             airlines = ", ".join(str(a) for a in airlines)
+        leg_airlines = []
+        for leg in it.get("legs") or []:
+            cs = leg.get("carriers") or []
+            leg_airlines.append((cs[0] or {}).get("name", "") if cs else "")
         out.append(Offer(
             source="skyscanner",
             price=float(price),
@@ -88,6 +92,7 @@ def parse_flights(items, depart, ret) -> list[Offer]:
             url=url,
             agent=it.get("cheapestAgent") or (cheapest or {}).get("name", ""),
             extra={
+                "leg_airlines": leg_airlines,
                 "searchUrl": it.get("searchUrl", ""),
                 "agents": [{"name": a.get("name"), "price": a.get("price"), "url": a.get("bookingUrl")}
                            for a in agents[:6]],
@@ -140,3 +145,11 @@ def calendar(token, actor, origin, dest, start, end, market="KR", currency="KRW"
     items = run_actor(token, actor, calendar_payload(origin, dest, start, end, market, currency,
                                                      monitor_name, reset))
     return parse_calendar(items)
+
+
+def monthly_usage_usd(token) -> float:
+    r = requests.get("https://api.apify.com/v2/users/me/usage/monthly", params={"token": token}, timeout=20)
+    if r.status_code >= 400:
+        raise SourceError(f"Apify 사용량 확인 실패 (HTTP {r.status_code})")
+    d = r.json().get("data", {})
+    return float(d.get("totalUsageCreditsUsdAfterVolumeDiscount") or d.get("totalUsageCreditsUsdBeforeVolumeDiscount") or 0)

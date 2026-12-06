@@ -29,6 +29,17 @@ def telegram_send(token: str, chat_id: str, text_html: str, url: str | None = No
             raise RuntimeError(data.get("description", "텔레그램 전송 실패"))
 
 
+def telegram_photo(token: str, chat_id: str, png: bytes, caption: str = "") -> None:
+    if not token or not chat_id:
+        return
+    r = requests.post(f"https://api.telegram.org/bot{token}/sendPhoto",
+                      data={"chat_id": chat_id, "caption": caption[:1000]},
+                      files={"photo": ("chart.png", png, "image/png")}, timeout=30)
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("description", "텔레그램 사진 전송 실패"))
+
+
 def telegram_find_chat_id(token: str) -> str | None:
     """User sends any message to the bot first; returns the latest chat id."""
     r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", timeout=20)

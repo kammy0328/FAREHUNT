@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 
 def app_dir() -> Path:
@@ -62,8 +62,9 @@ def new_watch(**kw) -> dict:
         "flex_trip_max": 6,
         "adults": 1,
         "nonstop_only": False,
-        "outbound_after_hour": None,  # e.g. 9  -> outbound departs at/after 09:00
-        "return_after_hour": None,    # e.g. 17 -> return departs at/after 17:00
+        "outbound_hours": None,       # [9, 16] -> outbound departs 09:00~16:59 (None = any time)
+        "return_hours": None,         # [17, 23] -> return departs 17:00~23:59
+        "include_bag": True,          # compare prices with 1 checked bag per person each way
         "target_price": 0,            # KRW, 0 = off. At/below this = 역대급 alert
         "deal_pct": 15,               # % below recent median -> 특가
         "mega_pct": 30,               # % below recent median and new all-time low -> 역대급
@@ -83,16 +84,17 @@ def default_watches() -> list[dict]:
             origin="OSA", destination="SEL", mode="flex",
             flex_days_ahead=90, flex_trip_min=3, flex_trip_max=6,
             deal_pct=20, mega_pct=35, interval_hours=24,
-            sources={"google": False, "skyscanner": True, "naver": False},
+            outbound_hours=[9, 16], return_hours=[17, 23],
+            sources={"google": False, "skyscanner": True, "naver": True},
             note="앞으로 90일 출발 왕복을 매일 훑어서 평소보다 크게 싼 날짜가 나오면 알림",
         ),
         new_watch(
             name="오사카→서울 2월 일정",
             origin="OSA", destination="SEL", mode="fixed",
             date_pairs=[["2027-02-07", "2027-02-11"], ["2027-02-20", "2027-02-23"]],
-            return_after_hour=17, interval_hours=12,
-            sources={"google": True, "skyscanner": True, "naver": False},
-            note="귀국편(서울→오사카) 17시 이후 출발만",
+            outbound_hours=[9, 16], return_hours=[17, 23], interval_hours=12,
+            sources={"google": True, "skyscanner": True, "naver": True},
+            note="가는 편 09~16시, 귀국편 17~23시 출발 · 위탁수하물 포함 가격",
         ),
     ]
 
@@ -117,6 +119,9 @@ DEFAULT_SETTINGS = {
     "watches": None,  # filled with default_watches() on first run
     "start_minimized": False,
     "realert_hours": 12,
+    "summary_enabled": True,
+    "summary_hour": 9,
+    "bag_fees": None,  # filled with baggage.DEFAULT_BAG_FEES on first run
 }
 
 
@@ -161,8 +166,19 @@ class Settings:
                     pass
             if not self.data.get("watches"):
                 self.data["watches"] = default_watches()
+            if not self.data.get("bag_fees"):
+                from .baggage import DEFAULT_BAG_FEES
+                self.data["bag_fees"] = copy.deepcopy(DEFAULT_BAG_FEES)
             # fill keys added in newer versions
             for w in self.data["watches"]:
+                if "outbound_after_hour" in w:  # v1.0 -> v1.1
+                    h = w.pop("outbound_after_hour")
+                    if w.get("outbound_hours") is None and h is not None:
+                        w["outbound_hours"] = [h, 23]
+                if "return_after_hour" in w:
+                    h = w.pop("return_after_hour")
+                    if w.get("return_hours") is None and h is not None:
+                        w["return_hours"] = [h, 23]
                 base = new_watch()
                 for k, v in base.items():
                     w.setdefault(k, v)
