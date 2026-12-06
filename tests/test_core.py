@@ -705,3 +705,16 @@ def test_alt_airports_and_sale_link(env):
     hits = eng.watches_for_sale(["제주항공 오사카 노선 특가 오픈!"])
     assert hits and hits[0]["name"] == "서울 오사카"
     assert not eng.watches_for_sale(["다낭 특가"])
+
+
+def test_price_grade():
+    now = time.time()
+    hist = [{"price": 300000 + (i % 4) * 6000, "ts": now - (15 - i) * DAY} for i in range(15)]
+    g = detector.price_grade(230000, hist, 300000)
+    assert g["grade"] == 5 and g["label"] == "무조건 사세요" and g["pos"] < 0.2
+    assert detector.price_grade(306000, hist, 300000)["grade"] == 3
+    assert detector.price_grade(330000, hist, 300000)["grade"] == 2
+    bad = detector.price_grade(380000, hist, 300000, drop_prob={"p": 45})
+    assert bad["grade"] == 1 and "45%" in bad["reason"] and bad["pos"] > 0.8
+    assert detector.price_grade(300000, hist[:1])["grade"] == 0          # not enough history yet
+    assert "●" in detector.grade_bar(g)

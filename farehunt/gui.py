@@ -868,6 +868,64 @@ class CardCanvas:
         _, dw, dh = self.text(x + pw + px(12), y + ph - px(26), dates, 11, MUTED)
         return x + pw + px(12) + dw + px(14), y + ph - px(26), ph
 
+    GRADE_STYLE = {5: ("#ffffff", "#16a34a"), 4: (GOOD, GOOD_BG), 3: (TEXT, CARD_HI), 2: (WARN, WARN_BG),
+                   1: ("#ffffff", "#dc2626"), 0: (MUTED, CARD_HI)}
+    SEG = ["#22c55e", "#84cc16", "#eab308", "#f97316", "#ef4444"]
+
+    def grade_for(self, r, d):
+        """Verdict for a stored best/combo row, computed from its own 30-day history."""
+        from . import detector
+        db = self.app.db
+        hist = [h for h in db.history(self.w["id"], r["key"], r["source"]) if h["ts"] < r["ts"] - 1]
+        return detector.price_grade(r["price"], hist, db.all_time_min(self.w["id"], r["key"], r["source"], before=r["ts"] - 1),
+                                    d.get("expected"), d.get("flag"), d.get("drop_prob"))
+
+    def verdict(self, x, y, g):
+        """Big pill: 무조건 사세요 / 싸요 / 평범 / 조금 비싸요 / 비싸요, plus the reason."""
+        if not g:
+            return y
+        fg, bg_ = self.GRADE_STYLE[g["grade"]]
+        f = cfont(11, True)
+        w, h = f.measure(g["label"]) + px(22), f.metrics("linespace") + px(8)
+        r_ = self.rounded(x, y, x + w, y + h, px(6), fill=bg_, outline="")
+        self.cv.create_text(x + w / 2, y + h / 2, text=g["label"], font=f, fill=fg)
+        self.text(x + w + px(10), y + (h - cfont(9).metrics("linespace")) / 2, g["reason"], 9, MUTED)
+        if g["grade"] == 5:
+            self._pulse_rect(r_, bg_)
+        return y + h + px(10)
+
+    def gauge(self, x, y, g, width=None):
+        """싸다 ━━━●━━ 비싸다 bar with the usual price marked."""
+        if not g or g.get("pos") is None:
+            return y
+        W = width or px(300)
+        bh = px(6)
+        n = len(self.SEG)
+        seg = W / n
+        for i, c in enumerate(self.SEG):
+            self.cv.create_rectangle(x + i * seg + (1 if i else 0), y, x + (i + 1) * seg - 1, y + bh, fill=c, width=0)
+        # usual price tick
+        tx = x + W * 0.5
+        self.cv.create_line(tx, y - px(3), tx, y + bh + px(3), fill=TEXT, width=max(1, px(1)))
+        mx = x + W * g["pos"]
+        rr = px(7)
+        self.cv.create_oval(mx - rr, y + bh / 2 - rr, mx + rr, y + bh / 2 + rr, fill=TEXT, outline=CARD, width=px(2))
+        ly = y + bh + px(6)
+        self.text(x, ly, "싸다", 8, FAINT)
+        self.text(x + W, ly, "비싸다", 8, FAINT, anchor="ne")
+        _, _, h = self.text(tx, ly, f"평소 {fmt(g['ref'])}", 8, MUTED, anchor="n")
+        return ly + h + px(8)
+
+    def _pulse_rect(self, item, base):
+        def step(i=0):
+            if not self.cv.winfo_exists() or not self.cv.type(item):
+                return
+            k = (1 + __import__("math").sin(i / 9)) / 2
+            self.cv.itemconfigure(item, fill=anim.mix(base, "#22c55e", k * 0.6))
+            if i < 400:
+                self.cv.after(40, step, i + 1)
+        step()
+
     def bag_chip(self, x, y, extra):
         if not self.w.get("include_bag") or "bag" not in (extra or {}):
             return self.chip(x, y, "수하물 별도", MUTED, CARD_HI)
@@ -881,13 +939,16 @@ class CardCanvas:
         _, cw, ch = self.text(x, y, caption, 9, FAINT, True)
         self.text(x + cw, y, f"   {seller_txt(d.get('source'), d.get('agent'))} 최저  ·  {ago(r['ts'])}", 9, FAINT)
         y += ch + px(4)
+        g = self.grade_for(r, d)
+        y = self.verdict(x, y + px(4), g)
         cx, cy, ph = self.price_line(x, y, r["price"], date_txt(r["depart"], r["ret"]), f"{self.w['id']}|{r['key']}|offer")
         self.bag_chip(cx, cy + px(2), ex)
         y += ph + px(2)
         if "bag" in ex and ex.get("bag"):
             _, _, h = self.text(x, y, f"운임 {ex['base']:,.0f}원 + 위탁수하물 {ex['bag']:,.0f}원", 9, FAINT)
             y += h
-        y = self.legs(x, y + px(10), ex.get("legs"))
+        y = self.gauge(x, y + px(12), g, min(px(340), maxw))
+        y = self.legs(x, y + px(4), ex.get("legs"))
         y = self.insights(x, y + px(4), maxw, d, r["url"] or links_["스카이스캐너"])
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=r["url"] or links_["스카이스캐너"]: webbrowser.open(u), True)
         alts = [a for a in d.get("alts") or [] if a.get("price") != r["price"] or a.get("url") != r["url"]]
@@ -956,6 +1017,8 @@ class CardCanvas:
             _, cw, ch = self.text(x, y, "편도 2장 조합", 9, FAINT, True)
             self.text(x + cw, y, f"   네이버 최저  ·  가는 편·오는 편 따로 예약  ·  {ago(combo['ts'])}", 9, FAINT)
             y += ch + px(4)
+            g = self.grade_for(combo, d)
+            y = self.verdict(x, y + px(4), g)
             cx, cy, ph = self.price_line(x, y, combo["price"], date_txt(combo["depart"], combo["ret"]),
                                          f"{w['id']}|{combo['key']}|combo")
             bag = {"base": oe.get("base", 0) + be.get("base", 0), "bag": (oe.get("bag") or 0) + (be.get("bag") or 0),
@@ -971,8 +1034,9 @@ class CardCanvas:
             if bag.get("bag"):
                 _, _, h = self.text(x, y, f"운임 {bag['base']:,.0f}원 + 위탁수하물 {bag['bag']:,.0f}원", 9, FAINT)
                 y += h
+            y = self.gauge(x, y + px(12), g, min(px(340), maxw))
             legs = (oe.get("legs") or [])[:1] + (be.get("legs") or [])[:1]
-            y = self.legs(x, y + px(10), legs, [o_.get("price"), b_.get("price")])
+            y = self.legs(x, y + px(4), legs, [o_.get("price"), b_.get("price")])
             bw, bh = self.button(x, y + px(2), "가는 편 예약", lambda: webbrowser.open(d.get("out_url") or links_["네이버"]), True)
             self.button(x + bw + px(8), y + px(2), "오는 편 예약", lambda: webbrowser.open(d.get("back_url") or links_["네이버"]), True)
             return y + bh + px(6)

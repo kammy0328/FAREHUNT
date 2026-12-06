@@ -272,3 +272,83 @@ def weekday_text(out_pat: dict | None, back_pat: dict | None) -> str | None:
     if back_pat and back_pat["cheap_pct"] >= 3:
         parts.append(f"오는 편은 {back_pat['cheap']}요일이 {back_pat['cheap_pct']:.0f}% 저렴")
     return " · ".join(parts) or None
+
+
+# ---------------------------------------------------------------- one-glance verdict
+GRADES = {
+    5: ("무조건 사세요", "good+"),
+    4: ("싸요 · 사도 좋아요", "good"),
+    3: ("평범한 가격", "info"),
+    2: ("조금 비싸요", "warn"),
+    1: ("비싸요 · 기다리세요", "bad"),
+}
+
+
+def price_grade(price: float, history: list[dict], all_time_min: float | None = None,
+                expected: float | None = None, flag: str | None = None, drop_prob: dict | None = None,
+                typical: list | None = None) -> dict | None:
+    """Turn everything we know into one verdict + a position on a cheap..expensive scale.
+    history: {'price','ts'} rows of the same date pair / window (about 30 days)."""
+    prices = [h["price"] for h in history] + [price]
+    days = len({int(h["ts"] // 86400) for h in history})
+    ref = expected or daily_baseline(history, min_days=3)
+    lo_hist = min(prices)
+    hi_hist = max(prices)
+    if ref is None and typical and len(typical) >= 2 and typical[0] and typical[1]:
+        ref = (typical[0] + typical[1]) / 2
+        lo_hist, hi_hist = min(lo_hist, typical[0]), max(hi_hist, typical[1])
+    if ref is None:
+        return {"grade": 0, "label": "판단 보류", "level": "info", "pct": None, "pos": None,
+                "reason": f"기록 {days}일치 · 3일 이상 쌓이면 판정해요"}
+    pct = (price / ref - 1) * 100
+    low = min(x for x in [all_time_min, lo_hist] if x)
+    near_low = price <= low * 1.01
+    if flag == "error" or pct <= -25 or (near_low and pct <= -12):
+        g = 5
+    elif pct <= -7 or (near_low and pct <= -3):
+        g = 4
+    elif pct < 7:
+        g = 3
+    elif pct < 18:
+        g = 2
+    else:
+        g = 1
+    p = (drop_prob or {}).get("p")
+    if g == 3 and near_low and p is not None and p < 30:
+        g = 4
+    label, level = GRADES[g]
+    if pct <= -1:
+        reason = f"평소보다 {-pct:.0f}% 쌈"
+    elif pct >= 1:
+        reason = f"평소보다 {pct:.0f}% 비쌈"
+    else:
+        reason = "평소 수준"
+    if near_low and len(history) >= 3:
+        reason += " · 기록상 최저"
+    if g <= 2 and p is not None and p >= 30:
+        reason += f" · 더 내려갈 확률 {p}%"
+    return {"grade": g, "label": label, "level": level, "pct": pct, "pos": _grade_pos(pct, g),
+            "ref": ref, "reason": reason}
+
+
+# each verdict owns one fifth of the gauge, so the marker always sits on the verdict's colour;
+# the usual price (0%) is the middle of the bar
+_BANDS = {5: (-40, -25), 4: (-25, -7), 3: (-7, 7), 2: (7, 18), 1: (18, 40)}
+
+
+def _grade_pos(pct: float, g: int) -> float:
+    a, b = _BANDS[g]
+    t = min(max((pct - a) / (b - a), 0.0), 1.0)
+    band = 5 - g                                  # 0 (cheapest) .. 4 (most expensive)
+    return round((band + (0.15 + 0.7 * t)) / 5, 3)
+
+
+def grade_bar(grade: dict, width: int = 11) -> str:
+    """Text gauge for Telegram: 싸다 ━━━●━━━━━━ 비싸다"""
+    if not grade or grade.get("pos") is None:
+        return ""
+    i = round(grade["pos"] * (width - 1))
+    return "싸다 " + "━" * i + "●" + "━" * (width - 1 - i) + " 비싸다"
+
+
+GRADE_EMOJI = {5: "🟢", 4: "🟢", 3: "🟡", 2: "🟠", 1: "🔴", 0: "⚪"}

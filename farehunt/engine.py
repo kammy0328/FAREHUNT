@@ -330,10 +330,17 @@ class Engine:
             dates = f"📅 {day_txt(best.depart_date)} → {day_txt(best.return_date)} · {n}박 {n + 1}일"
         else:
             dates = f"📅 {day_txt(best.depart_date)} 출발 (편도)"
+        ex0 = extras or {}
+        g = detector.price_grade(best.price, [h for h in self.db.history(w["id"], key, "best") if h["price"] != best.price
+                                              or time.time() - h["ts"] > 60],
+                                 self.db.all_time_min(w["id"], key, "best", before=time.time() - 60), ex0.get("expected"),
+                                 verdict.flag, ex0.get("drop_prob"))
         lines = [
             f"{head} · {html.escape(w['name'])}",
             rule,
             f"💰 <b>{fmt(best.price)}</b>  {kind} · 성인 {w['adults']}명",
+            *([f"{detector.GRADE_EMOJI[g['grade']]} <b>{g['label']}</b> · {g['reason']}",
+               f"<code>{detector.grade_bar(g)}</code>"] if g and g["grade"] else []),
             bag_line(best.extra, w.get("include_bag")),
             dates,
         ]
@@ -973,7 +980,11 @@ class Engine:
                    ((d.get("back") or {}).get("extra", {}).get("legs") or [])[:1]
         fl = " / ".join(f"{l.get('flight') or l.get('airline', '')} {l.get('dep', '')[11:16]}" for l in legs if l)
         when = f"{day_txt(cur['depart'])} → {day_txt(cur['ret'])}" if cur["ret"] else day_txt(cur["depart"] or "")
-        return (f"<b>{html.escape(w['name'])}</b>\n💰 <b>{fmt(cur['price'])}</b> {kind}{diff}\n📅 {when}"
+        g = detector.price_grade(cur["price"], [h for h in self.db.history(w["id"], cur["key"], src) if h["ts"] < cur["ts"] - 1],
+                                 self.db.all_time_min(w["id"], cur["key"], src, before=cur["ts"] - 1), d.get("expected"), d.get("flag"),
+                                 d.get("drop_prob"))
+        gl = f"\n{detector.GRADE_EMOJI[g['grade']]} <b>{g['label']}</b> · {g['reason']}" if g and g["grade"] else ""
+        return (f"<b>{html.escape(w['name'])}</b>\n💰 <b>{fmt(cur['price'])}</b> {kind}{diff}{gl}\n📅 {when}"
                 + (f"\n✈️ {html.escape(fl)}" if fl else "") + f"\n📉{low_txt.replace(' · ', ' ')}"
                 + (f"\n🧭 {d['signal']['label']} · {d['signal']['reason']}" if d.get("signal") else "")
                 + (f"\n📆 {day_txt(d['nearby']['dep'])} → {day_txt(d['nearby']['ret'])} 이면 약 {fmt(d['nearby']['save'])} 더 저렴"
