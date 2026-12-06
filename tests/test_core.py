@@ -97,7 +97,7 @@ def test_naver_helpers():
         "https://flight.naver.com/flights/international/OSA-SEL-20270207/SEL-OSA-20270211?adult=1&fareType=Y"
     assert "domestic" in naver.build_url("GMP", "CJU", "2027-02-07")
     import pathlib
-    text = (pathlib.Path(__file__).parent / "naver_sample.txt").read_text()
+    text = (pathlib.Path(__file__).parent / "naver_sample.txt").read_text(encoding="utf-8")
     offers = naver.parse_cards(text, "2027-02-07", "2027-02-11", "u")
     assert len(offers) > 50
     cheapest = min(offers, key=lambda o: o.price)
