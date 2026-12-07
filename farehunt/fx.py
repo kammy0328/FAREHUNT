@@ -13,6 +13,7 @@ SOURCES = [
     ("https://api.frankfurter.dev/v1/latest?base=KRW&symbols=JPY", lambda j: (j["rates"]["JPY"], None)),
 ]
 MAX_AGE = 6 * 3600
+LAST_USD = None     # dollars per won, when the source has it (used for bag fees priced in USD)
 
 
 def fetch() -> tuple[float, float]:
@@ -22,7 +23,10 @@ def fetch() -> tuple[float, float]:
         try:
             r = requests.get(url, timeout=12, headers={"User-Agent": UA})
             r.raise_for_status()
-            rate, ts = pick(r.json())
+            j = r.json()
+            rate, ts = pick(j)
+            global LAST_USD
+            LAST_USD = (j.get("rates") or {}).get("USD") or LAST_USD
             if rate and 0.01 < float(rate) < 1:
                 return float(rate), float(ts or time.time())
         except Exception as e:  # noqa: BLE001
@@ -46,6 +50,8 @@ def refresh_async(settings, on_done=None, force=False):
             settings.set("fx_krw_jpy", r)
             settings.set("fx_ts", t)
             settings.set("fx_fetched", time.time())
+            if LAST_USD:
+                settings.set("fx_krw_usd", float(LAST_USD))
             if on_done:
                 on_done(r, t)
         except Exception:  # noqa: BLE001

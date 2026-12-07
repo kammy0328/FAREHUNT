@@ -105,6 +105,9 @@ class Scheduler(threading.Thread):
                             self._run(w["id"])
                     if self.summary_due():
                         self._run(SUMMARY_ID)
+                    if time.time() - float(self.s.get("last_archive", 0)) > 6 * 3600:
+                        self.s.set("last_archive", time.time())
+                        self.archive_past()
                     if time.time() - float(self.s.get("last_compact", 0)) > 86400:
                         self.s.set("last_compact", time.time())
                         try:
@@ -133,6 +136,23 @@ class Scheduler(threading.Thread):
             except Exception as e:  # never let the loop die
                 self.db.log(None, "error", f"스케줄러 오류: {e}")
             self._stop.wait(self.tick)
+
+    def archive_past(self):
+        try:
+            names = self.s.archive_past()
+        except Exception as e:  # noqa: BLE001
+            self.db.log("__app__", "warn", f"지난 감시 정리 실패: {e}")
+            return []
+        if names:
+            msg = "출발일이 모두 지나서 '지난 감시'로 옮겼어요: " + ", ".join(names)
+            self.db.log("__app__", "ok", msg)
+            try:
+                self.engine.on_event("archived", {"names": names})
+                if self.engine.telegram_ready():
+                    self.engine._send("🗂 " + msg)
+            except Exception:  # noqa: BLE001
+                pass
+        return names
 
     def _interval(self, w) -> float:
         try:

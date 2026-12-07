@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import html
 import json
+import os
 import statistics
 import time
 import traceback
@@ -100,6 +101,20 @@ class Sources:
         return google.search(self.s.get("serpapi_key"), w["origin"], w["destination"], dep, ret,
                              per_person(w), w["nonstop_only"], w.get("outbound_hours"),
                              w.get("return_hours"), self.s.get("currency"))
+
+    def google_jp(self, w, dep, ret):
+        """Same search as Japanese customers see it: Japanese point of sale, priced in yen."""
+        rh = w.get("return_hours")
+        if rh and int(rh[0]) > int(rh[1]):
+            rh = [int(rh[0]), 23]
+        return google.search(self.s.get("serpapi_key"), w["origin"], w["destination"], dep, ret,
+                             per_person(w), w["nonstop_only"], w.get("outbound_hours"), rh,
+                             "JPY", gl="jp", hl="ja")
+
+    def google_booking(self, w, offer):
+        return google.booking_page(self.s.get("serpapi_key"), w["origin"], w["destination"], offer.depart_date,
+                                   offer.return_date, offer.extra.get("booking_token"), per_person(w),
+                                   self.s.get("currency"))
 
     def google_return(self, w, offer):
         rh = w.get("return_hours")
@@ -294,13 +309,32 @@ class Engine:
             return
         table = self.s.get("bag_fees") or baggage.DEFAULT_BAG_FEES
         legs = 2 if any(o.return_date for o in offers) else 1
+        rates = self.fx_rates()
         for o in offers:
             if "base" in o.extra:
                 continue
-            fee, known = baggage.bag_total(o.extra.get("leg_airlines", []), o.airline,
-                                           2 if o.return_date else legs, 1, table)
+            n = 2 if o.return_date else legs
+            ls = o.extra.get("legs") or []
+            origins = [lg.get("from") or "" for lg in ls[:n]]
+            if len(origins) < n:              # no per-leg data: outbound leaves the origin, return the destination
+                origins = (origins + [w.get("origin", ""), w.get("destination", "")][len(origins):])[:n]
+            fee, known = baggage.bag_total(o.extra.get("leg_airlines", []), o.airline, n, 1, table, origins, rates)
             o.extra.update(base=o.price, bag=fee, bag_known=known)
             o.price += fee
+
+    def fx_rates(self) -> dict:
+        """Won per yen / per dollar from the cached exchange rates (fx.py)."""
+        out = {}
+        try:
+            j = float(self.s.get("fx_krw_jpy") or 0)
+            u = float(self.s.get("fx_krw_usd") or 0)
+            if j:
+                out["JPY"] = 1 / j
+            if u:
+                out["USD"] = 1 / u
+        except Exception:  # noqa: BLE001
+            pass
+        return out
 
     # ------------------------------------------------------------------ live progress
     def _step(self, w, text, advance=True):
@@ -442,8 +476,13 @@ class Engine:
         last = self.db.last_alert(w["id"], key)
         if not detector.should_alert(last, verdict.tier, best.price, now=time.time()):
             return False
-        self._complete_legs(w, best)
         mega = verdict.tier == "mega"
+        if mega and w.get("auto_open_on_mega", True):
+            self._open_booking(w, best, combo)       # first, before anything else: seconds can matter
+            opened_early = True
+        else:
+            opened_early = False
+        self._complete_legs(w, best)
         head = "🔥 <b>역대급 특가</b>" if mega else "💸 <b>특가</b>"
         if verdict.flag == "error":
             head = "🚨 <b>오류 운임 의심</b> · 빨리 확인하세요" if mega else "🚨 <b>비정상 저가</b> (재확인 안 됨)"
@@ -553,9 +592,34 @@ class Engine:
                 notify.toast(title, plain, best.url, self.icon_path)
             except Exception:
                 pass
-        if mega and w.get("auto_open_on_mega", True) and best.url:
+        if mega and not opened_early and w.get("auto_open_on_mega", True) and best.url:
             notify.open_url(best.url)
         return True
+
+    def _open_booking(self, w, best: Offer, combo: dict | None = None):
+        """역대급: open the booking page in the browser right away. Google results go one step further,
+        to the seller's own page with these flights already selected; one-way combos open both tickets."""
+        if combo and (combo.get("out_url") or combo.get("back_url")):
+            for u in (combo.get("out_url"), combo.get("back_url")):
+                if u:
+                    notify.open_url(u)
+            return
+        url = best.url
+        try:
+            if best.source == "google":
+                self._complete_legs(w, best)          # round trips: the return leg carries the booking token
+                fn = getattr(self.src, "google_booking", None)
+                if fn and best.extra.get("booking_token"):
+                    page = fn(w, best)
+                    if page:
+                        url = google.booking_launcher(page, os.path.dirname(os.path.abspath(getattr(self.db, "path", "."))))
+                        best.extra["booking_with"] = page.get("name")
+        except Exception as e:  # noqa: BLE001 - fall back to the search page
+            self.db.log(w["id"], "warn", f"예약 페이지 바로 열기 실패, 검색 페이지로 열어요: {e}")
+        if url:
+            notify.open_url(url)
+            self._log(w["id"], "ok", "역대급 특가: 예약 페이지를 자동으로 열었어요"
+                      + (f" ({best.extra['booking_with']})" if best.extra.get("booking_with") else ""))
 
     def _complete_legs(self, w, best: Offer):
         """Google's first search only describes the outbound flight; fetch the return for the alert."""
@@ -572,6 +636,10 @@ class Engine:
             return
         if not back:
             return
+        back = dict(back)
+        tok = back.pop("_booking_token", None)
+        if tok:
+            best.extra["booking_token"] = tok
         legs.append(back)
         best.extra["legs"] = legs
         if back.get("airline"):
@@ -579,7 +647,8 @@ class Engine:
                                           back["airline"].split(",")[0].strip()]
             if w.get("include_bag") and "base" in best.extra:
                 fee, known = baggage.bag_total(best.extra["leg_airlines"], best.airline, 2, 1,
-                                               self.s.get("bag_fees") or baggage.DEFAULT_BAG_FEES)
+                                               self.s.get("bag_fees") or baggage.DEFAULT_BAG_FEES,
+                                               [w.get("origin", ""), w.get("destination", "")], self.fx_rates())
                 best.extra.update(bag=fee, bag_known=known)
                 best.price = best.extra["base"] + fee
 
@@ -1242,6 +1311,12 @@ class Engine:
         self._step(w, f"'{w['name']}' 확인 시작", advance=False)
         try:
             msg = self._check_flex(w) if w["mode"] == "flex" else self._check_fixed(w)
+            try:
+                jp = self._jp_site_check(w)
+            except Exception as e:  # noqa: BLE001 - optional extra, never breaks the check
+                jp = ""
+                self._log(w["id"], "warn", f"일본 사이트 비교 실패: {e}")
+            msg += jp
             self._log(w["id"], "ok", msg)
             self._track(w, "_run", True)
             return msg
@@ -1258,6 +1333,73 @@ class Engine:
             self._live_min.pop(w["id"], None)
             self.on_event("progress", {"watch_id": w["id"], "text": "확인 끝", "ts": time.time(), "frac": 1.0})
             self.on_event("done", {"watch_id": w["id"]})
+
+    JP_SITE_EVERY = 2 * 86400    # one extra Google search per Japan-departure watch every 2 days
+
+    def _jp_site_check(self, w, force=False) -> str:
+        """Watches leaving Japan: price the current cheapest dates once more as a Japanese customer
+        (Japanese Google Flights, yen), converted at today's rate. Japanese sites/airline sites in yen
+        are sometimes cheaper than the Korean-won price for the very same flight."""
+        if not baggage.in_japan(w.get("_o0") or w["origin"]) or not w.get("sources", {}).get("google", True):
+            return ""
+        if not self.s.get("serpapi_key"):
+            return ""
+        last = dict(self.s.get("jp_site_last") or {})
+        if not force and time.time() - float(last.get(w["id"], 0)) < self.JP_SITE_EVERY:
+            return ""
+        if not force and not self.google_spare():
+            return ""
+        suffix = "|bag" if w.get("include_bag") else ""
+        fresh = [r for r in self.db.latest(w["id"], 80)
+                 if r["source"] == "best" and time.time() - r["ts"] < 3600 and r["key"].endswith(suffix)
+                 and (suffix or not r["key"].endswith("|bag")) and r["depart"]]
+        if not fresh:
+            return ""
+        ref = min(fresh, key=lambda r: r["price"])
+        dep, ret = ref["depart"], ref["ret"] or ""
+        self._step(w, "일본 사이트(엔화) 가격 비교 중", advance=False)
+        offers, _ = self.src.google_jp(w, dep, ret)
+        last[w["id"]] = time.time()
+        self.s.set("jp_site_last", last)
+        offers = [o for o in offers if passes_time_filter(o, w.get("outbound_hours"), None)]
+        if w.get("nonstop_only"):
+            offers = [o for o in offers if not o.stops]
+        if not offers:
+            return ""
+        per_yen = self.fx_rates().get("JPY") or baggage.FALLBACK_KRW["JPY"]
+        for o in offers:
+            o.extra["jpy"] = o.price
+            o.price = round(o.price * per_yen)
+        self._apply_bags(w, offers)
+        best = self._best(offers)
+        if w.get("adults", 1) > 1:
+            best_total = best.price * int(w["adults"])
+        else:
+            best_total = best.price
+        diff = ref["price"] - best_total
+        detail = {"jpy": best.extra["jpy"] * max(int(w.get("adults", 1)), 1), "krw": best_total,
+                  "rate": per_yen, "kr_price": ref["price"], "diff": diff, "airline": best.airline,
+                  "depart_time": best.depart_time, "bag": best.extra.get("bag")}
+        self.db.add_obs(w["id"], ref["key"], "jpsite", best_total, dep, ret, best.url, detail)
+        yen = f"¥{detail['jpy']:,.0f}"
+        if diff >= max(10000, ref["price"] * 0.05):
+            sig = f"{w['id']}|{ref['key']}|{round(best_total, -3)}"
+            sent = {k: v for k, v in (self.s.get("jp_site_sent") or {}).items() if time.time() - v < 3 * 86400}
+            if sig not in sent:
+                dates = f"{dep[5:].replace('-', '/')}" + (f" ~ {ret[5:].replace('-', '/')}" if ret else " 편도")
+                title = f"🇯🇵 {w['name']}: 일본 사이트가 {diff:,.0f}원 더 싸요"
+                body = "\n".join([
+                    f"<b>{html.escape(title)}</b>",
+                    f"{dates}  {html.escape(best.airline or '')}",
+                    f"일본 판매가 {yen} ≈ {fmt(best_total)}  ·  한국 판매가 {fmt(ref['price'])}",
+                    f"환율 1엔 = {per_yen:.2f}원 기준, 카드 해외결제 수수료는 별도예요",
+                ])
+                self._send(body, url=best.url)
+                self.db.add_alert(w["id"], ref["key"], "jpsite", best_total, title, body, best.url)
+                sent[sig] = time.time()
+                self.s.set("jp_site_sent", sent)
+            return f" · 🇯🇵 일본 사이트 {yen} ({diff:,.0f}원 쌈)"
+        return f" · 일본 사이트 {yen}" + (f" ({-diff:,.0f}원 비쌈)" if diff < 0 else "")
 
     def check_sales(self) -> str:
         kws = self.s.get("sale_keywords") or []

@@ -44,7 +44,7 @@ BAD = "#f87171"
 BAD_BG = "#2d1517"
 TIER_COLOR = {"mega": (ACCENT, "#33180f"), "deal": (GOOD, GOOD_BG), "sale": ("#7aa2f7", "#16203a"),
               "fault": (BAD, BAD_BG)}
-TIER_NAME = {"mega": "역대급", "deal": "특가", "sale": "공지", "fault": "문제"}
+TIER_NAME = {"mega": "역대급", "deal": "특가", "sale": "공지", "fault": "문제", "jpsite": "일본가"}
 
 
 def resource(rel: str) -> str:
@@ -569,6 +569,8 @@ class WatchEditor(ctk.CTkToplevel):
         w["sources"] = {k: v.get() for k, v in self.v_src.items()}
         w["interval_hours"] = float(self.o_int.get().replace("시간마다", ""))
         w["auto_open_on_mega"] = self.v_open.get()
+        if w.get("archived") and any(p and p[0] >= dt.date.today().isoformat() for p in w.get("date_pairs") or []):
+            w["archived"], w["enabled"] = False, True        # new dates added: back to the active list
         w["adaptive"] = self.v_adapt.get()
         w["nearby_days"] = 2 if self.v_near.get() else 0
         w["alt_airports"] = self.v_alt.get()
@@ -894,6 +896,35 @@ class CardCanvas:
     def _tag(self):
         self.n += 1
         return f"t{self.n}"
+
+    @staticmethod
+    def _jp_row(page, w, key):
+        """Latest Japanese-site price for this date pair (only while it's recent)."""
+        if not key:
+            return None
+        for r in page.app.db.latest(w["id"], 600):
+            if r["source"] == "jpsite" and r["key"] == key:
+                return r if time.time() - r["ts"] < 3 * 86400 else None
+        return None
+
+    def jp_line(self, x, y, r):
+        try:
+            d = json.loads(r["detail"] or "{}")
+        except Exception:  # noqa: BLE001
+            d = {}
+        diff = d.get("diff") or 0
+        yen = f"¥{(d.get('jpy') or 0):,.0f}"
+        if diff > 0:
+            msg, col = f"일본 사이트 {yen} ≈ {r['price']:,.0f}원  ·  한국 판매가보다 {diff:,.0f}원 쌈", GOOD
+        else:
+            msg, col = f"일본 사이트 {yen} ≈ {r['price']:,.0f}원  ·  한국 판매가가 {-diff:,.0f}원 더 쌈", FAINT
+        _, tw, th = self.text(x, y, "🇯🇵", 9, col)
+        _, mw, _ = self.text(x + tw + px(6), y, msg, 9, col, bold=diff > 0)
+        if r["url"]:
+            self.link(x + tw + mw + px(14), y, "열기 ›", lambda u=r["url"]: notify.open_url(u), color=ACCENT)
+        self.text(x + tw + px(6), y + th + px(2), f"{ago(r['ts'])} 확인 · 1엔 = {(d.get('rate') or 0):.2f}원 · 해외결제 수수료 별도",
+                  8, FAINT)
+        return y + th * 2 + px(14)
 
     def text(self, x, y, s, size=10, color=TEXT, bold=False, anchor="nw", width=None):
         it = self.cv.create_text(x, y, text=s, font=cfont(size, bold), fill=color, anchor=anchor,
@@ -1350,6 +1381,9 @@ class CardCanvas:
                 blocks.append(lambda yy: self.combo(x, yy, left_w, cal, combo, rt, lk2))
                 if rt and combo and combo["price"] < rt["price"]:
                     blocks.reverse()
+            jp = self._jp_row(page, w, rt["key"] if rt else None)
+            if jp:
+                blocks.insert(1 if rt else 0, lambda yy, jp=jp: self.jp_line(x, yy, jp))
             if not blocks:
                 blocks.append(lambda yy: yy + self.text(x, yy, "아직 확인 전이에요. '지금 확인'을 누르면 바로 조회해요.", 10, MUTED)[2] + px(6))
         else:
@@ -1363,14 +1397,18 @@ class CardCanvas:
                 if c and r and c["ts"] < r["ts"] - 3600:
                     c = None                       # stale (that run's one-way check failed)
                 lk = all_links(w["origin"], w["destination"], dep, ret, w["adults"])
-                pair = []
+                pair, rt_fn = [], None
                 if r:
-                    pair.append(lambda yy, r=r, lk=lk: self.offer(x, yy, left_w, r, page._detail(r),
-                                                                   "왕복 최저가" if r["ret"] else "편도 최저가", lk))
+                    rt_fn = lambda yy, r=r, lk=lk: self.offer(x, yy, left_w, r, page._detail(r),  # noqa: E731
+                                                              "왕복 최저가" if r["ret"] else "편도 최저가", lk)
+                    pair.append(rt_fn)
                 if c:
                     pair.append(lambda yy, c=c, r=r, lk=lk: self.combo(x, yy, left_w, None, c, r, lk))
                     if r and c["price"] < r["price"]:
                         pair.reverse()
+                jp = self._jp_row(page, w, key)
+                if jp and rt_fn:
+                    pair.insert(pair.index(rt_fn) + 1, lambda yy, jp=jp: self.jp_line(x, yy, jp))
                 if not pair:
                     pair.append(lambda yy, dep=dep, ret=ret: yy + self.text(x, yy, f"{date_txt(dep, ret)}   아직 확인 전", 10, FAINT)[2] + px(6))
                 blocks += pair
@@ -1765,10 +1803,21 @@ class WatchesPage(ctk.CTkFrame):
             text=f"감시 {sum(1 for w in ws if w['enabled'])}개 실행 중  ·  예상 월 사용량 구글 {tot_g}/{SERPAPI_FREE}회, Apify ${tot_a:.2f}/$5"
                  + self.app.fx_text(),
             text_color=WARN if over else FAINT)
-        if not ws:
+        active = [w for w in ws if not w.get("archived")]
+        past = [w for w in ws if w.get("archived")]
+        if not active:
             label(self.list, "감시가 없어요. 오른쪽 위 '+ 감시 추가'로 시작하세요.", 13, MUTED).pack(pady=60)
-        for w in ws:
+        for w in active:
             self._card(w)
+        if past:
+            show = getattr(self, "_show_past", False)
+            lk = label(self.list, ("▾ " if show else "▸ ") + f"지난 감시 {len(past)}개 (출발일이 지나 꺼둠, 기록은 남아 있어요)",
+                       12, FAINT, cursor="hand2")
+            lk.pack(anchor="w", padx=16, pady=(14, 6))
+            lk.bind("<Button-1>", lambda e: (setattr(self, "_show_past", not show), self.refresh()))
+            if show:
+                for w in past:
+                    self._card(w)
         self.after(10, lambda: self.list._parent_canvas.yview_moveto(y))
 
     # ---------------------------------------------------------------- data
@@ -2228,8 +2277,9 @@ class SettingsPage(ctk.CTkFrame):
         Btn(f, "실행 기록 보기", lambda: webbrowser.open(
             "https://github.com/kammy0328/FAREHUNT/actions/workflows/patrol.yml"), width=120).pack(side="left")
 
-        c = section("위탁수하물 요금표", "1인·편도·첫 번째 위탁수하물 사전 구매 요금(원). 0이면 운임에 포함. 2026년 가을 일본 노선 기준이라 "
-                    "가끔 항공사 홈페이지에서 확인해 고쳐주세요. 목록에 없는 항공사는 40,000원으로 추정해요.")
+        c = section("위탁수하물 요금표", "1인·편도·첫 번째 위탁수하물 사전 구매 요금(원). 0이면 운임에 포함. "
+                    "'/ 일본 출발 4000엔'을 붙이면 일본에서 출발하는 편은 그 요금을 오늘 환율로 계산해요. "
+                    "항공사 공식 요금표(2026년 9~12월, 일본 노선) 기준이고, 목록에 없는 항공사는 40,000원으로 추정해요.")
         from .baggage import table_to_text
         self.t_bag = ctk.CTkTextbox(c, height=170, fg_color=PANEL, border_color=LINE, border_width=1,
                                     font=font(12), text_color=TEXT)
@@ -2745,6 +2795,10 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self.hide)
         self._start_tray()
         self.sched.start()
+        from .tgcmd import TelegramCommands
+        self.tgcmd = TelegramCommands(self.s, self.db, self.sched, self.engine,
+                                      on_paused=lambda v: self.events.put(("paused", {"value": v})))
+        self.tgcmd.start()
         self.after(500, self._poll)
         self.after(4000, self._update_tick)
         self.after(30000, self._tick)
@@ -3212,6 +3266,9 @@ class App(ctk.CTk):
 
     def _pause(self):
         self.sched.paused = not self.sched.paused
+        self._show_paused()
+
+    def _show_paused(self):
         self.l_status.configure(text="●  일시정지" if self.sched.paused else "●  감시 중",
                                 text_color=WARN if self.sched.paused else GOOD)
         self.b_pause.configure(text="다시 시작" if self.sched.paused else "일시정지")
@@ -3222,6 +3279,9 @@ class App(ctk.CTk):
             while True:
                 kind, data = self.events.get_nowait()
                 wp = self.pages["감시 목록"]
+                if kind == "paused":                   # paused / resumed from Telegram
+                    self._show_paused()
+                    continue
                 if kind == "progress":                 # live lines: no full refresh for these
                     self.progress_log.append(data)
                     del self.progress_log[:-400]
@@ -3249,6 +3309,9 @@ class App(ctk.CTk):
                     self.toast_status(data["title"], ACCENT)
                 if kind == "fx":
                     self._load_fx(fetch=False)
+                    self.refresh_all()
+                if kind == "archived":
+                    self.toast_status("지난 감시로 옮김: " + ", ".join(data.get("names", [])))
                     self.refresh_all()
                 if kind in ("telegram_missing", "telegram_failed"):
                     msg = ("텔레그램이 설정되지 않아 알림을 못 보냈어요 · 설정에서 봇 토큰과 Chat ID를 넣어 주세요"

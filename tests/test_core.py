@@ -973,3 +973,106 @@ def test_fixed_mode_one_way_combo(env, monkeypatch):
     assert "편도 2장" in msg
     rows = [r for r in db.latest(w["id"], 50) if r["source"] == "combo"]
     assert rows and rows[0]["price"] == 230000 and rows[0]["key"] == f"{dep}|{ret}"
+
+
+def test_bag_fee_from_japan_in_yen():
+    from farehunt import baggage
+    t = baggage.DEFAULT_BAG_FEES
+    # Air Seoul: 40,000 won from Korea, 4,000 yen from Japan (at 9.5 won/yen = 38,000)
+    total, known = baggage.bag_total(["에어서울", "에어서울"], "", 2, 1, t, ["ICN", "KIX"], {"JPY": 9.5})
+    assert known and total == 40000 + 38000
+    assert baggage.bag_total(["진에어"], "", 1, 1, t, ["UKB"])[0] == 0
+    txt = baggage.table_to_text(t)
+    assert "에어서울 = 40000 / 일본 출발 4,000엔" in txt
+    back = baggage.text_to_table(txt, t)
+    assert [r for r in back if r["name"] == "에어서울"][0]["fee_jp"] == "4000 JPY"
+    old = [{"name": "에어서울", "aliases": [], "fee": 42000}]
+    m = baggage.merge_defaults(old)
+    assert m[0]["fee"] == 42000 and m[0]["fee_jp"] == "4000 JPY"
+
+
+def test_japan_site_price(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    s.set("serpapi_key", "k")
+    s.set("fx_krw_jpy", 0.1)                         # 1 yen = 10 won
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(name="osaka", origin="OSA", destination="SEL", mode="fixed", date_pairs=[[dep, ret]],
+                  include_bag=False, sources={"google": True, "skyscanner": False, "naver": False})
+    fake.g_price = 300000
+    fake.google_jp = lambda ww, d, r: ([Offer("google", 25000, d, r, url="https://jp")], {})
+    msg = eng.check_watch(w)
+    assert "일본 사이트" in msg and "50,000원 쌈" in msg
+    assert any("일본 사이트가" in a[2] for a in sent)
+    n = len(sent)
+    eng.check_watch(w)                                # throttled: no second Japanese search / alert
+    assert len(sent) == n
+
+
+def test_telegram_commands(env):
+    from farehunt import tgcmd
+    s, db, fake, eng, sent, opened = env
+    assert tgcmd.parse("/check@FareBot 오사카") == ("check", "오사카")
+    assert tgcmd.parse("상태") == ("status", "")
+    assert tgcmd.parse("오늘 날씨") == (None, "")
+
+    class Sched:
+        paused = False
+        running_id = None
+        ran = []
+
+        def run_now(self, wid, manual=False):
+            self.ran.append((wid, manual))
+
+        def _interval(self, w):
+            return 12
+    w = new_watch(name="오사카→서울 2월", mode="fixed", date_pairs=[])
+    s.set("watches", [w])
+    sc = Sched()
+    t = tgcmd.TelegramCommands(s, db, sc, eng)
+    replies = []
+    t.reply = replies.append
+    t.handle("/check 오사카")
+    assert sc.ran == [(w["id"], True)] and "확인 시작" in replies[-1]
+    t.handle("정지")
+    assert sc.paused and "일시정지" in replies[-1]
+    t.handle("/status")
+    assert "오사카→서울 2월" in replies[-1] and "일시정지" in replies[-1]
+    t.handle("/resume")
+    assert not sc.paused
+
+
+def test_archive_past_watches(tmp_path):
+    s = Settings(tmp_path / "s.json")
+    w1 = new_watch(name="old", mode="fixed", date_pairs=[["2027-02-07", "2027-02-11"]])
+    w2 = new_watch(name="half", mode="fixed", date_pairs=[["2027-02-07", "2027-02-11"], ["2027-03-01", "2027-03-04"]])
+    w3 = new_watch(name="flex", mode="flex")
+    s.set("watches", [w1, w2, w3])
+    assert s.archive_past("2027-02-10") == ["old"]
+    ws = {w["name"]: w for w in s.watches()}
+    assert ws["old"]["archived"] and not ws["old"]["enabled"]
+    assert ws["half"]["date_pairs"] == [["2027-03-01", "2027-03-04"]] and not ws["half"].get("archived")
+    assert not ws["flex"].get("archived")
+    assert s.archive_past("2027-02-10") == []
+
+
+def test_mega_opens_seller_booking_page(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ""]], include_bag=False, return_hours=None,
+                  outbound_hours=None, sources={"google": True, "skyscanner": False, "naver": False})
+    seed_history(db, w["id"], f"{dep}|", 200000)
+    fake.g_price = 100000
+    orig = fake.google
+    def g(ww, d, r):
+        offers, ins = orig(ww, d, r)
+        for o in offers:
+            o.extra["booking_token"] = "TOK"
+        return offers, ins
+    monkeypatch.setattr(fake, "google", g)
+    fake.google_booking = lambda ww, o: {"name": "제주항공", "url": "https://www.google.com/travel/clk/f",
+                                         "post": "u=abc&x=1"}
+    eng.check_watch(w)
+    assert opened and opened[0].startswith("file:///") and opened[0].endswith("farehunt_booking.html")
+    page = open("/" + opened[0][len("file:///"):], encoding="utf-8").read()
+    assert 'name="u" value="abc"' in page and "clk/f" in page

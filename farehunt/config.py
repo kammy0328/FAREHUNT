@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.15.2"
+VERSION = "1.16.0"
 
 
 def app_dir() -> Path:
@@ -242,9 +242,8 @@ class Settings:
                     if w.get("mode") == "flex":
                         w.setdefault("sources", {})["google"] = True
                 self.data["migrated_flex_google"] = True
-            if not self.data.get("bag_fees"):
-                from .baggage import DEFAULT_BAG_FEES
-                self.data["bag_fees"] = copy.deepcopy(DEFAULT_BAG_FEES)
+            from .baggage import merge_defaults
+            self.data["bag_fees"] = merge_defaults(self.data.get("bag_fees"))
             # fill keys added in newer versions
             for w in self.data["watches"]:
                 if "outbound_after_hour" in w:  # v1.0 -> v1.1
@@ -289,6 +288,32 @@ class Settings:
             else:
                 ws.append(watch)
             self.save()
+
+    def archive_past(self, today_iso: str | None = None) -> list[str]:
+        """Date-specified watches: drop dates that have already departed, and move a watch whose dates
+        are all over into '지난 감시' (switched off, kept with its history). Returns the archived names."""
+        import datetime as _dt
+        today_iso = today_iso or _dt.date.today().isoformat()
+        archived = []
+        with self._lock:
+            changed = False
+            for w in self.data["watches"]:
+                if w.get("mode") != "fixed" or w.get("archived"):
+                    continue
+                pairs = w.get("date_pairs") or []
+                live = [p for p in pairs if p and p[0] >= today_iso]
+                if len(live) != len(pairs):
+                    w["past_pairs"] = (w.get("past_pairs") or []) + [p for p in pairs if p not in live]
+                    w["date_pairs"] = live
+                    changed = True
+                if pairs and not live:
+                    w["archived"], w["enabled"] = True, False
+                    w["archived_at"] = today_iso
+                    archived.append(w["name"])
+                    changed = True
+            if changed:
+                self.save()
+        return archived
 
     def delete_watch(self, watch_id: str):
         with self._lock:

@@ -11,7 +11,7 @@ ENDPOINT = "https://serpapi.com/search.json"
 
 
 def build_params(api_key, origin, dest, depart, ret, adults=1, nonstop=False,
-                 outbound_hours=None, return_hours=None, currency="KRW"):
+                 outbound_hours=None, return_hours=None, currency="KRW", gl="kr", hl="ko"):
     p = {
         "engine": "google_flights",
         "api_key": api_key,
@@ -20,8 +20,8 @@ def build_params(api_key, origin, dest, depart, ret, adults=1, nonstop=False,
         "outbound_date": depart,
         "type": 1 if ret else 2,
         "currency": currency,
-        "hl": "ko",
-        "gl": "kr",
+        "hl": hl,
+        "gl": gl,
         "adults": adults,
         "sort_by": 2,  # price
     }
@@ -91,18 +91,19 @@ def parse(data: dict, depart: str, ret: str) -> tuple[list[Offer], dict]:
                 url=url,
                 agent="구글 항공편",
                 extra={"leg_airlines": [airlines[0]] * (2 if ret else 1) if airlines else [],
-                       "legs": [leg], "departure_token": it.get("departure_token")},
+                       "legs": [leg], "departure_token": it.get("departure_token"),
+                       "booking_token": it.get("booking_token")},
             ))
     insights = data.get("price_insights") or {}
     return offers, insights
 
 
 def search(api_key, origin, dest, depart, ret="", adults=1, nonstop=False,
-           outbound_hours=None, return_hours=None, currency="KRW", timeout=60):
+           outbound_hours=None, return_hours=None, currency="KRW", timeout=60, gl="kr", hl="ko"):
     if not api_key:
         raise SourceError("SerpApi 키가 설정되지 않았어요")
     params = build_params(api_key, origin, dest, depart, ret, adults, nonstop,
-                          outbound_hours, return_hours, currency)
+                          outbound_hours, return_hours, currency, gl, hl)
     try:
         r = requests.get(ENDPOINT, params=params, timeout=timeout)
     except requests.RequestException as e:
@@ -138,7 +139,57 @@ def return_leg(api_key, origin, dest, depart, ret, departure_token, adults=1, no
     if not offers:
         return None
     best = min(offers, key=lambda o: o.price)
-    return best.extra["legs"][0]
+    leg = dict(best.extra["legs"][0])
+    if best.extra.get("booking_token"):
+        leg["_booking_token"] = best.extra["booking_token"]
+    return leg
+
+
+def booking_page(api_key, origin, dest, depart, ret, booking_token, adults=1, currency="KRW",
+                 timeout=20) -> dict | None:
+    """The 'book with ...' options for one chosen itinerary. Returns {"name", "url", "post"} for the first
+    option sold as one ticket (airline's own site first). Opening it lands on the seller's booking page
+    with the flights already selected."""
+    params = build_params(api_key, origin, dest, depart, ret, adults, currency=currency)
+    params["booking_token"] = booking_token
+    for k in ("sort_by", "stops"):
+        params.pop(k, None)
+    try:
+        data = requests.get(ENDPOINT, params=params, timeout=timeout).json()
+    except Exception as e:
+        raise SourceError(f"SerpApi 예약 링크 조회 실패: {e}") from e
+    opts = []
+    for o in data.get("booking_options") or []:
+        t = o.get("together") or o.get("departing")
+        br = (t or {}).get("booking_request") or {}
+        if br.get("url"):
+            opts.append((0 if t.get("airline") else 1, t.get("price") or 0, t.get("book_with", ""), br))
+    if not opts:
+        return None
+    opts.sort(key=lambda x: (x[0], x[1]))
+    _, _, name, br = opts[0]
+    return {"name": name, "url": br["url"], "post": br.get("post_data") or ""}
+
+
+def booking_launcher(page: dict, folder: str) -> str:
+    """A tiny local page that POSTs to Google's booking redirect, landing on the seller's checkout.
+    Returns its file:// URL."""
+    import html as _h
+    import os
+    from urllib.parse import parse_qsl
+    fields = "".join(f'<input type="hidden" name="{_h.escape(k)}" value="{_h.escape(v)}">'
+                     for k, v in parse_qsl(page.get("post") or "", keep_blank_values=True))
+    method = "post" if page.get("post") else "get"
+    doc = (f'<!doctype html><meta charset="utf-8"><title>FAREHUNT · 예약 페이지로 이동 중</title>'
+           f'<body style="background:#0f1115;color:#ddd;font-family:sans-serif;padding:40px">'
+           f'{_h.escape(page.get("name") or "")} 예약 페이지로 이동 중...'
+           f'<form id="f" method="{method}" action="{_h.escape(page["url"])}">{fields}</form>'
+           f'<script>document.getElementById("f").submit()</script>')
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "farehunt_booking.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(doc)
+    return "file:///" + path.replace("\\", "/").lstrip("/")
 
 
 def explore(api_key, departure_id, currency="KRW", timeout=60) -> list[dict]:

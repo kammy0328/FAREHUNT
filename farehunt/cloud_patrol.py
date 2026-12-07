@@ -119,7 +119,7 @@ def check_prices(cfg, st):
             if w.get("include_bag"):
                 for o in offers:
                     fee, _ = baggage.bag_total(o.extra.get("leg_airlines", []), o.airline, 2 if ret else 1, 1,
-                                               baggage.DEFAULT_BAG_FEES)
+                                               baggage.DEFAULT_BAG_FEES, [w.get("origin", ""), w.get("destination", "")])
                     o.price += fee
             best = min(offers, key=lambda o: o.price)
             key = f"{w['id']}|{dep}|{ret}"
