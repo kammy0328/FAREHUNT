@@ -2317,6 +2317,8 @@ class StatusPage(ctk.CTkFrame):
         else:
             T(r, "   최신 버전이에요" if info else "   업데이트 확인 중", 10, FAINT, bg=CARD).pack(side="left")
             Btn(r, "업데이트 확인", app.check_update, width=120).pack(side="right")
+        T(box, f"기록 파일 {app.db.size_mb():.1f}MB · 90일 넘은 기록은 하루 최저가만 남기고 매일 정리해요", 9, FAINT,
+          bg=CARD).pack(anchor="w", padx=px(16), pady=px((0, 10)))
         self.l_upd = T(box, app.update_msg or "", 9, MUTED, bg=CARD)
         if app.update_msg:
             self.l_upd.pack(anchor="w", padx=px(16), pady=px((0, 10)))

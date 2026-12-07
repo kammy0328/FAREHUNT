@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import os
 import time
 from pathlib import Path
 
@@ -210,6 +211,32 @@ class DB:
             except (ValueError, TypeError):
                 r["detail"] = {}
         return rows
+
+    def compact(self, days=90) -> int:
+        """Keep the history small: observations older than `days` are reduced to the cheapest one per
+        watch / date pair / site / day (charts, record lows and verdicts only use daily lows), old work
+        logs are dropped, and the file is vacuumed when a lot was removed. Returns rows removed."""
+        cut = time.time() - days * DAY
+        before = self._all("SELECT COUNT(*) n FROM observations")[0]["n"]
+        self._exec("""
+            DELETE FROM observations WHERE ts < ? AND id NOT IN (
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (
+                        PARTITION BY watch_id, key, source, CAST(ts / 86400 AS INTEGER) ORDER BY price, ts) rn
+                    FROM observations WHERE ts < ?) WHERE rn = 1)""", (cut, cut))
+        removed = before - self._all("SELECT COUNT(*) n FROM observations")[0]["n"]
+        self._exec("DELETE FROM runs WHERE ts < ?", (cut,))
+        self._exec("DELETE FROM source_events WHERE ts < ?", (time.time() - 60 * DAY,))
+        if removed > 5000:
+            with self._lock:
+                self.conn.execute("VACUUM")
+        return removed
+
+    def size_mb(self) -> float:
+        try:
+            return os.path.getsize(self.path) / 1048576
+        except (OSError, AttributeError):
+            return 0.0
 
     def add_source_event(self, source, ok, message=""):
         self._exec("INSERT INTO source_events(source, ts, ok, message) VALUES (?,?,?,?)",

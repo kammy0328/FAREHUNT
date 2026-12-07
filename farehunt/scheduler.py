@@ -99,6 +99,14 @@ class Scheduler(threading.Thread):
                             self._run(w["id"])
                     if self.summary_due():
                         self._run(SUMMARY_ID)
+                    if time.time() - float(self.s.get("last_compact", 0)) > 86400:
+                        self.s.set("last_compact", time.time())
+                        try:
+                            n = self.db.compact(90)
+                            if n:
+                                self.db.log("__app__", "ok", f"오래된 기록 정리: {n:,}줄")
+                        except Exception as e:  # noqa: BLE001
+                            self.db.log("__app__", "warn", f"기록 정리 실패: {e}")
                     if self.s.get("feeds_enabled", True) and self.due(self.db.last_run(FEEDS_ID),
                                                                      float(self.s.get("feeds_minutes", 10)) / 60):
                         self._run(FEEDS_ID)

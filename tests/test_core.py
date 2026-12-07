@@ -844,3 +844,16 @@ def test_explore_and_origin_posts(env):
         assert eng.explore_snapshot("ICN")[0]["pct"] > 30
     finally:
         E.google.explore = orig
+
+
+def test_compact_keeps_daily_lows(env):
+    s, db, fake, eng, sent, opened = env
+    old = time.time() - 120 * DAY
+    for i, p in enumerate([300000, 280000, 310000]):          # same old day: keep only 280k
+        db.add_obs("w", "k", "best", p, "d", "r", "u", None, old + i * 60)
+    db.add_obs("w", "k", "best", 290000, "d", "r", "u", None, old + 2 * DAY)
+    db.add_obs("w", "k", "best", 270000, "d", "r", "u")          # recent: untouched
+    assert db.compact(90) == 2
+    left = sorted(r["price"] for r in db._all("SELECT price FROM observations WHERE watch_id='w'"))
+    assert left == [270000, 280000, 290000]
+    assert db.all_time_min("w", "k", "best") == 270000
