@@ -352,3 +352,40 @@ def grade_bar(grade: dict, width: int = 11) -> str:
 
 
 GRADE_EMOJI = {5: "🟢", 4: "🟢", 3: "🟡", 2: "🟠", 1: "🔴", 0: "⚪"}
+
+
+def suggest_target(history: list[dict], min_days: int = 5) -> dict | None:
+    """A target price from this watch's own record: the 20th percentile of daily lows,
+    rounded down to 5,000원. Hitting it means a better buy than 4 out of 5 days seen."""
+    by_day: dict[int, float] = {}
+    for h in history:
+        d = int(h["ts"] // 86400)
+        by_day[d] = min(by_day.get(d, h["price"]), h["price"])
+    lows = sorted(by_day.values())
+    if len(lows) < min_days:
+        return None
+    k = max(0, int(len(lows) * 0.2) - 1) if len(lows) >= 10 else 0
+    v = int(lows[k] // 5000 * 5000)
+    return {"price": v, "days": len(lows), "low": lows[0], "median": statistics.median(lows)}
+
+
+def round_trip_grid(out: dict, back: dict, min_n: int, max_n: int, fixed_ret: dict | None = None) -> dict:
+    """Cheapest round trip per departure date from two one-way calendars.
+    -> {dep: {'price', 'ret', 'nights'}}"""
+    import datetime as _dt
+    res = {}
+    for d, r in out.items():
+        if not r.get("price"):
+            continue
+        d0 = _dt.date.fromisoformat(d)
+        best = None
+        for n in range(int(min_n), int(max_n) + 1):
+            rr = (d0 + _dt.timedelta(days=n)).isoformat()
+            b = back.get(rr)
+            if b and b.get("price"):
+                tot = r["price"] + b["price"]
+                if best is None or tot < best["price"]:
+                    best = {"price": tot, "ret": rr, "nights": n}
+        if best:
+            res[d] = best
+    return res

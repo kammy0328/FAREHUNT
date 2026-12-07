@@ -718,3 +718,21 @@ def test_price_grade():
     assert bad["grade"] == 1 and "45%" in bad["reason"] and bad["pos"] > 0.8
     assert detector.price_grade(300000, hist[:1])["grade"] == 0          # not enough history yet
     assert "●" in detector.grade_bar(g)
+
+
+def test_target_holidays_calendar_update():
+    from farehunt import holidays_kr_jp, updater
+    now = time.time()
+    hist = [{"price": 300000 + i * 3000, "ts": now - i * DAY} for i in range(20)]
+    sug = detector.suggest_target(hist)
+    assert sug and sug["price"] % 5000 == 0 and 300000 <= sug["price"] <= 312000
+    assert detector.suggest_target(hist[:3]) is None
+    assert "설날" in holidays_kr_jp.trip_text("2027-02-07", "2027-02-11")
+    assert holidays_kr_jp.trip_text("2027-01-19", "2027-01-21") is None
+    out = {"2027-03-01": {"price": 100000}, "2027-03-02": {"price": 90000}}
+    back = {"2027-03-04": {"price": 80000}, "2027-03-05": {"price": 50000}, "2027-03-06": {"price": 70000}}
+    g = detector.round_trip_grid(out, back, 3, 4)
+    assert g["2027-03-01"] == {"price": 150000, "ret": "2027-03-05", "nights": 4}
+    assert g["2027-03-02"]["price"] == 140000
+    assert updater.is_newer({"version": "1.9.0", "url": "u"}, "1.8.9")
+    assert not updater.is_newer({"version": "1.8.2", "url": "u"}, "1.8.2")

@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     watch_id TEXT, ts REAL NOT NULL, level TEXT, message TEXT
 );
+CREATE TABLE IF NOT EXISTS source_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT, ts REAL NOT NULL, ok INTEGER, message TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_source_events ON source_events(source, ts);
 """
 
 DAY = 86400
@@ -161,6 +166,27 @@ class DB:
     # ---------- run log ----------
     def log(self, watch_id, level, message):
         self._exec("INSERT INTO runs(watch_id,ts,level,message) VALUES (?,?,?,?)", (watch_id, time.time(), level, message))
+
+    def add_source_event(self, source, ok, message=""):
+        self._exec("INSERT INTO source_events(source, ts, ok, message) VALUES (?,?,?,?)",
+                   (source, time.time(), 1 if ok else 0, (message or "")[:300]))
+
+    def source_stats(self, days=7):
+        """{source: {'ok','fail','last_ok','last_err','last_err_ts'}} for the status page."""
+        since = time.time() - days * DAY
+        out = {}
+        for r in self._all("SELECT source, ok, COUNT(*) n, MAX(ts) t FROM source_events WHERE ts>=? GROUP BY source, ok", (since,)):
+            d = out.setdefault(r["source"], {"ok": 0, "fail": 0, "last_ok": None, "last_err": None, "last_err_ts": None})
+            if r["ok"]:
+                d["ok"], d["last_ok"] = r["n"], r["t"]
+            else:
+                d["fail"] = r["n"]
+        for src, d in out.items():
+            e = self._all("SELECT ts, message FROM source_events WHERE source=? AND ok=0 ORDER BY ts DESC LIMIT 1", (src,))
+            if e:
+                d["last_err"], d["last_err_ts"] = e[0]["message"], e[0]["ts"]
+        self._exec("DELETE FROM source_events WHERE ts < ?", (time.time() - 60 * DAY,))
+        return out
 
     def recent_logs(self, limit=300):
         return self._all("SELECT * FROM runs ORDER BY ts DESC LIMIT ?", (limit,))

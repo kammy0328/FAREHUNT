@@ -20,7 +20,7 @@ from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERS
 from .db import DB
 from .engine import Engine, fmt
 from .links import all_links
-from . import airlines, anim, fx, i18n, places
+from . import airlines, anim, fx, holidays_kr_jp, i18n, links, places, updater
 from .pickers import DateRangePicker, PlacePicker
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
@@ -112,6 +112,11 @@ def autostart_enabled() -> bool:
 
 
 WEEKDAYS = "월화수목금토일"
+
+
+def city_name(code):
+    p = places.BY_CODE.get((code or "").upper())
+    return p.name.split()[0] if p else code
 
 
 def date_txt(dep, ret=""):
@@ -347,6 +352,13 @@ class WatchEditor(ctk.CTkToplevel):
         self.e_target = entry(f, f"{int(w.get('target_price') or 0):,}" if w.get("target_price") else "", 140, "없음")
         self.e_target.pack(side="left")
         label(f, "원 이하면 무조건 역대급 알림", 12, MUTED).pack(side="left", padx=8)
+        sug = self._target_suggestion(w)
+        if sug:
+            tf = tk.Frame(s, bg=PANEL)
+            tf.pack(anchor="w", pady=px((4, 0)))
+            T(tf, f"추천 {sug['price']:,}원  (기록 {sug['days']}일 중 하위 20%, 최저 {sug['low']:,.0f}원)", 9, MUTED, bg=PANEL).pack(side="left")
+            Link(tf, "  적용", lambda v=sug["price"]: (self.e_target.delete(0, "end"), self.e_target.insert(0, f"{v:,}")),
+                 ACCENT, ACCENT_HI, 9, True, bg=PANEL).pack(side="left")
         self.v_open = ctk.BooleanVar(value=w.get("auto_open_on_mega", True))
         ctk.CTkCheckBox(s, text="역대급 특가면 예약 페이지 자동으로 열기", variable=self.v_open, font=font(12),
                         fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(10, 0))
@@ -444,6 +456,16 @@ class WatchEditor(ctk.CTkToplevel):
         d = int(self.s_days.get())
         self.l_days.configure(text=f"오늘부터 {d}일 안에 출발하는 모든 날짜를 매번 훑어요 (~{(dt.date.today() + dt.timedelta(days=d)):%m/%d})")
         self._update_cost()
+
+    def _target_suggestion(self, w):
+        from . import detector
+        if not w.get("id"):
+            return None
+        try:
+            rows = self.app.db.obs_with_depart(w["id"], days=60)
+        except Exception:  # noqa: BLE001
+            return None
+        return detector.suggest_target(rows)
 
     def _pct_changed(self):
         self.l_deal.configure(text=f"특가: 평소보다 {int(self.s_deal.get())}% 이상 쌀 때")
@@ -962,32 +984,63 @@ class CardCanvas:
     def offer(self, x, y, maxw, r, d, caption, links_):
         ex = d.get("extra") or {}
         _, cw, ch = self.text(x, y, caption, 9, FAINT, True)
-        self.text(x + cw, y, f"   {seller_txt(d.get('source'), d.get('agent'))} 최저  ·  {ago(r['ts'])}", 9, FAINT)
+        self.text(x + cw, y, f"  ·  {seller_txt(d.get('source'), d.get('agent'))}  ·  {ago(r['ts'])}", 9, FAINT)
         y += ch + px(4)
         g = self.grade_for(r, d)
         y = self.verdict(x, y + px(4), g, maxw)
         cx, cy, ph = self.price_line(x, y, r["price"], date_txt(r["depart"], r["ret"]), f"{self.w['id']}|{r['key']}|offer")
         y += self.chips_after_price(x, maxw, cx, cy, ph, [self.bag_label(ex)])
         y += ph + px(2)
-        if "bag" in ex and ex.get("bag"):
-            _, _, h = self.text(x, y, f"운임 {ex['base']:,.0f}원 + 위탁수하물 {ex['bag']:,.0f}원", 9, FAINT)
-            y += h
         y = self.gauge(x, y + px(12), g, min(px(340), maxw))
         y = self.legs(x, y + px(4), ex.get("legs"), maxw=maxw)
-        y = self.insights(x, y + px(4), maxw, d, r["url"] or links_["스카이스캐너"])
-        bw, bh = self.button(x, y + px(2), "예약하기", lambda u=r["url"] or links_["스카이스캐너"]: webbrowser.open(u), True)
+        url = r["url"] or links_["스카이스캐너"]
+        more_k = f"{self.w['id']}|{r['key']}|more"
+        more = more_k in self.page.expanded
+        hol = holidays_kr_jp.trip_text(r["depart"], r["ret"]) if r.get("depart") else None
+        if more:
+            if "bag" in ex and ex.get("bag"):
+                y = self.info_line(x, y, maxw, "운임", f"{ex['base']:,.0f}원 + 위탁수하물 {ex['bag']:,.0f}원")
+            if hol:
+                y = self.info_line(x, y, maxw, "공휴일", hol)
+            y = self.insights(x, y + px(2), maxw, d, url)
+        else:
+            y = self.best_hint(x, y, maxw, d)
+        bw, bh = self.button(x, y + px(2), "예약하기", lambda u=url: webbrowser.open(u), True)
+        n_more = sum(bool(v) for v in (d.get("signal"), d.get("drop_prob"), d.get("weekday"), d.get("alt"),
+                                       d.get("value_pick"), d.get("nearby"), hol))
+        lx = x + bw + px(18)
+        if n_more:
+            mw, _ = self.link(lx, y + px(9), f"자세히 {'▴' if more else '▾'}", lambda k=more_k: self.page._toggle_alts(k),
+                              MUTED, TEXT, 9, True)
+            lx += mw + px(18)
         alts = [a for a in d.get("alts") or [] if a.get("price") != r["price"] or a.get("url") != r["url"]]
         if alts:
             k = f"{self.w['id']}|{r['key']}"
             open_ = k in self.page.expanded
-            self.link(x + maxw, y + px(8), f"다른 항공편 {len(alts)}개  {'▴' if open_ else '▾'}",
-                      lambda k=k: self.page._toggle_alts(k), TEXT, ACCENT, 9, True, anchor="ne")
+            self.link(lx, y + px(9), f"다른 항공편 {len(alts)}개 {'▴' if open_ else '▾'}",
+                      lambda k=k: self.page._toggle_alts(k), MUTED, TEXT, 9, True)
             y += bh + px(6)
             if open_:
                 y = self.alts(x, y + px(8), alts)
         else:
             y += bh + px(6)
         return y
+
+    def best_hint(self, x, y, maxw, d):
+        """Collapsed card: only the single most useful money-saving hint."""
+        cands = []
+        if d.get("alt"):
+            al = d["alt"]
+            cands.append((al["save"], "대체 공항", f"{al['name']}({al['code']}) {al['side']}이면 이동비 포함 {al['save']:,.0f}원 저렴",
+                          "예약하기 ›", lambda u=al.get("url"): webbrowser.open(u)))
+        if d.get("nearby"):
+            nb = d["nearby"]
+            cands.append((nb["save"], "주변 날짜", f"{date_txt(nb['dep'], nb['ret'])} 이면 약 {nb['save']:,.0f}원 저렴",
+                          "열기 ›", lambda u=nb.get("url"): webbrowser.open(u)))
+        if not cands:
+            return y
+        _, lab, txt, link, cmd = max(cands, key=lambda c: c[0])
+        return self.info_line(x, y, maxw, lab, txt, link, cmd)
 
     def alts(self, x, y, alts):
         heads = ["가격", "가는 편", "오는 편", "좌석", "수하물", ""]
@@ -1104,26 +1157,27 @@ class CardCanvas:
         rx = W - pad
         dw, _ = self.link(rx, y + px(5), "삭제", lambda: page._delete(w), FAINT, BAD, anchor="ne")
         ew, _ = self.link(rx - dw - px(16), y + px(5), "편집", lambda: WatchEditor(self.app, w), MUTED, TEXT, anchor="ne")
-        self.button(rx - dw - ew - px(32), y, "지금 확인", lambda: page._run(w), anchor="ne")
+        cw_ = 0
+        if PriceCalendar.available(self.app, w):
+            cw_, _ = self.link(rx - dw - ew - px(32), y + px(5), "달력", lambda: PriceCalendar(self.app, w), MUTED, TEXT,
+                               anchor="ne")
+            cw_ += px(16)
+        self.button(rx - dw - ew - cw_ - px(32), y, "지금 확인", lambda: page._run(w), anchor="ne")
         y += max(nh, th) + px(8)
 
-        cond = [f"{places.describe(w['origin'])} → {places.describe(w['destination'])}",
-                "상시 감시" if w["mode"] == "flex" else "날짜 지정", self._interval_txt()]
-        if w.get("outbound_hours"):
-            cond.append(f"가는 편 {w['outbound_hours'][0]}~{w['outbound_hours'][1]}시")
-        if w.get("return_hours"):
-            a, b = w["return_hours"]
-            cond.append(f"오는 편 {a}~{'다음날 ' if int(a) > int(b) else ''}{b}시")
-        cond.append("수하물 포함 비교" if w.get("include_bag") else "수하물 제외")
-        on = [n for k, n in (("skyscanner", "스카이스캐너"), ("google", "구글"), ("naver", "네이버")) if w.get("sources", {}).get(k)]
-        cond.append("·".join(on))
-        _, _, h = self.text(x, y, "    ".join(cond), 9, FAINT, width=W - 2 * pad)
+        cond = [f"{city_name(w['origin'])} → {city_name(w['destination'])}",
+                "상시 감시" if w["mode"] == "flex" else "날짜 지정", self._interval_txt(),
+                "수하물 포함" if w.get("include_bag") else "수하물 제외"]
+        _, _, h = self.text(x, y, "  ·  ".join(cond), 9, FAINT, width=W - 2 * pad)
         y += h + px(14)
         self.hline(x, W - pad, y)
         y += px(16)
 
-        chart_w, chart_h = px(380), px(160)
-        narrow = page.narrow or (W - 2 * pad - chart_w - px(28)) < px(660)
+        from . import chart
+        series = chart.watch_series(db, w)
+        has_chart = any(series.values())
+        chart_w, chart_h = (px(380), px(160)) if has_chart else (0, 0)
+        narrow = (not has_chart) or page.narrow or (W - 2 * pad - chart_w - px(28)) < px(660)
         left_w = W - 2 * pad if narrow else W - 2 * pad - chart_w - px(28)
         top = y
         blocks = []
@@ -1163,9 +1217,22 @@ class CardCanvas:
                 y += px(16)
             y = blk(y)
 
-        # chart
+        # chart (only once there is something to draw)
+        if has_chart:
+            y = self._chart(x, y, top, W, pad, narrow, chart_w, chart_h, series)
+        y = self._footer(x, y, W, pad)
+        H = y + pad
+        self.cv.coords(bg, *self._round_pts(1, 1, W - 1, H - 1, px(14)))
+        self.cv.configure(height=H)
+        if w["id"] in page.just_done:
+            page.just_done.discard(w["id"])
+            canvas_tween(self.cv, bg, "outline", GOOD, LINE, 1100)
+        return self.cv
+
+    def _chart(self, x, y, top, W, pad, narrow, chart_w, chart_h, series):
         from . import chart
-        img = chart.render(chart.watch_series(db, w), size=(380, 160), compact=True, bg=(21, 23, 28), tr=chart_tr(),
+        w, page = self.w, self.page
+        img = chart.render(series, size=(380, 160), compact=True, bg=(21, 23, 28), tr=chart_tr(),
                            scale=max(2, round(UI["s"] * 2)))
         photo = ImageTk.PhotoImage(img.resize((chart_w, chart_h), Image.LANCZOS))
         page._imgs.append(photo)
@@ -1178,8 +1245,10 @@ class CardCanvas:
         self.cv.tag_bind(t, "<Enter>", lambda _e: self.cv.configure(cursor="hand2"))
         self.cv.tag_bind(t, "<Leave>", lambda _e: self.cv.configure(cursor=""))
         chart_bottom = cy0 + h + px(4) + chart_h
-        y = max(y, chart_bottom) if not narrow else chart_bottom
+        return max(y, chart_bottom) if not narrow else chart_bottom
 
+    def _footer(self, x, y, W, pad):
+        w, db = self.w, self.app.db
         logs = [l for l in db.recent_logs(80) if l["watch_id"] == w["id"]][:1]
         if logs:
             y += px(12)
@@ -1190,13 +1259,7 @@ class CardCanvas:
             _, _, h = self.text(x, y, f"마지막 확인 {ago(l0['ts'])}   " + l0["message"].splitlines()[0][:160], 9, col,
                                 width=W - 2 * pad)
             y += h
-        H = y + pad
-        self.cv.coords(bg, *self._round_pts(1, 1, W - 1, H - 1, px(14)))
-        self.cv.configure(height=H)
-        if w["id"] in page.just_done:
-            page.just_done.discard(w["id"])
-            canvas_tween(self.cv, bg, "outline", GOOD, LINE, 1100)
-        return self.cv
+        return y
 
     def _interval_txt(self):
         base = float(self.w["interval_hours"])
@@ -1903,7 +1966,7 @@ class SettingsPage(ctk.CTkFrame):
                 r = fn()
                 self.after(0, lambda: self._msg(ok(r), GOOD))
             except Exception as e:
-                self.after(0, lambda: self._msg(f"{fail}: {e}", BAD))
+                self.after(0, lambda e=e: self._msg(f"{fail}: {e}", BAD))
         threading.Thread(target=run, daemon=True).start()
 
     def _serp_check(self):
@@ -1930,6 +1993,268 @@ class SettingsPage(ctk.CTkFrame):
 
 
 # ====================================================================== app
+class PriceCalendar(ctk.CTkToplevel):
+    """Month grid of the cheapest round trip per departure date, coloured cheap -> expensive,
+    with Korean / Japanese holidays. Click a day to open that trip on Skyscanner."""
+    TINT = ["#0f3b25", "#24391a", "#3a3514", "#432a12", "#47191b"]
+    INK = ["#4ade80", "#a3e635", "#facc15", "#fb923c", "#f87171"]
+
+    @staticmethod
+    def source(app, w):
+        if w["mode"] == "flex" and w.get("sources", {}).get("skyscanner"):
+            return w, True
+        from .config import calendar_donor
+        d = calendar_donor(w, app.s.watches())
+        return (d, d["origin"] == w["origin"]) if d else (None, True)
+
+    @classmethod
+    def available(cls, app, w):
+        src, _ = cls.source(app, w)
+        return bool(src and app.db.calendar(src["id"], "out"))
+
+    def __init__(self, app, w):
+        super().__init__(app, fg_color=BG)
+        from . import detector
+        self.app, self.w = app, w
+        self.title(f"가격 달력 · {w['name']}")
+        self.transient(app)
+        src, same = self.source(app, w)
+        out = app.db.calendar(src["id"], "out" if same else "back")
+        back = app.db.calendar(src["id"], "back" if same else "out")
+        if w["mode"] == "flex":
+            lo_n, hi_n = int(w["flex_trip_min"]), int(w["flex_trip_max"])
+        else:
+            ns = [(dt.date.fromisoformat(p[1]) - dt.date.fromisoformat(p[0])).days
+                  for p in w.get("date_pairs", []) if len(p) > 1 and p[1]]
+            lo_n, hi_n = (max(1, min(ns) - 1), max(ns) + 1) if ns else (3, 5)
+        self.grid_ = detector.round_trip_grid(out, back, lo_n, hi_n)
+        self.nights = (lo_n, hi_n)
+        prices = sorted(v["price"] for v in self.grid_.values())
+        self.cuts = [prices[int(len(prices) * q)] for q in (0.2, 0.4, 0.6, 0.8)] if len(prices) >= 5 else []
+        self.mine = {p[0] for p in w.get("date_pairs", [])} if w["mode"] == "fixed" else set()
+        first = min(self.grid_) if self.grid_ else dt.date.today().isoformat()
+        self.month = dt.date.fromisoformat(first).replace(day=1)
+        if self.mine:
+            self.month = dt.date.fromisoformat(min(self.mine)).replace(day=1)
+
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x", padx=px(22), pady=px((18, 4)))
+        T(top, "가격 달력", 15, TEXT, True, bg=BG).pack(side="left")
+        T(top, f"   {city_name(w['origin'])} → {city_name(w['destination'])} · {lo_n}~{hi_n}박 왕복 최저가", 10, MUTED, bg=BG).pack(side="left")
+        nav = tk.Frame(top, bg=BG)
+        nav.pack(side="right")
+        Link(nav, "‹", lambda: self._go(-1), TEXT, ACCENT, 15, True, bg=BG).pack(side="left", padx=px(8))
+        Link(nav, "›", lambda: self._go(1), TEXT, ACCENT, 15, True, bg=BG).pack(side="left", padx=px(8))
+        self.cv = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0)
+        self.cv.pack(padx=px(22), pady=px(6))
+        self.info = T(self, "날짜에 마우스를 올리면 자세히, 누르면 스카이스캐너로 열려요", 10, MUTED, bg=BG)
+        self.info.pack(anchor="w", padx=px(22))
+        leg = tk.Frame(self, bg=BG)
+        leg.pack(anchor="w", padx=px(22), pady=px((8, 18)))
+        T(leg, "싸다 ", 9, FAINT, bg=BG).pack(side="left")
+        for c in self.TINT:
+            tk.Frame(leg, bg=c, width=px(22), height=px(10)).pack(side="left", padx=1)
+        T(leg, " 비싸다      ", 9, FAINT, bg=BG).pack(side="left")
+        T(leg, "●", 9, BAD, bg=BG).pack(side="left")
+        T(leg, " 한국 공휴일   ", 9, FAINT, bg=BG).pack(side="left")
+        T(leg, "●", 9, "#60a5fa", bg=BG).pack(side="left")
+        T(leg, " 일본 공휴일   ·   편도 2장 최저가 합계, 수하물 제외", 9, FAINT, bg=BG).pack(side="left")
+        self._draw()
+        anim.fade_in(self, 160)
+
+    def _go(self, step):
+        m = self.month.month - 1 + step
+        self.month = dt.date(self.month.year + m // 12, m % 12 + 1, 1)
+        self._draw()
+
+    def _level(self, price):
+        if not self.cuts:
+            return 2
+        return sum(price > c for c in self.cuts)
+
+    def _draw(self):
+        cv = self.cv
+        cv.delete("all")
+        cw, chh, gap = px(64), px(56), px(4)
+        mw = 7 * (cw + gap)
+        for mi in range(2):
+            m0 = self.month.month - 1 + mi
+            first = dt.date(self.month.year + m0 // 12, m0 % 12 + 1, 1)
+            ox = mi * (mw + px(26))
+            cv.create_text(ox, 0, text=f"{first.year}년 {first.month}월", font=cfont(12, True), fill=TEXT, anchor="nw")
+            for i, wd in enumerate("월화수목금토일"):
+                cv.create_text(ox + i * (cw + gap) + cw / 2, px(30), text=wd, font=cfont(9),
+                               fill=BAD if i == 6 else ("#60a5fa" if i == 5 else FAINT))
+            d = first
+            row = 0
+            while d.month == first.month:
+                col = d.weekday()
+                x0, y0 = ox + col * (cw + gap), px(44) + row * (chh + gap)
+                self._cell(x0, y0, cw, chh, d)
+                if col == 6:
+                    row += 1
+                d += dt.timedelta(days=1)
+        cv.configure(width=2 * mw + px(26), height=px(44) + 6 * (chh + gap))
+
+    def _cell(self, x0, y0, cw, chh, d):
+        cv = self.cv
+        iso = d.isoformat()
+        g = self.grid_.get(iso)
+        past = d <= dt.date.today()
+        lvl = self._level(g["price"]) if g else None
+        fill = self.TINT[lvl] if g else PANEL
+        tag = f"d{iso}"
+        cv.create_rectangle(x0, y0, x0 + cw, y0 + chh, fill=fill, outline=ACCENT if iso in self.mine else "",
+                            width=px(2) if iso in self.mine else 0, tags=(tag,))
+        hol = holidays_kr_jp.on(iso)
+        dcol = FAINT if past else (BAD if (d.weekday() == 6 or any(c == "KR" for c, _ in hol)) else TEXT)
+        cv.create_text(x0 + px(6), y0 + px(4), text=str(d.day), font=cfont(9, True), fill=dcol, anchor="nw", tags=(tag,))
+        for i, (c, _) in enumerate(hol[:2]):
+            cx = x0 + cw - px(8) - i * px(9)
+            cv.create_oval(cx - px(3), y0 + px(7), cx + px(3), y0 + px(13), fill=BAD if c == "KR" else "#60a5fa",
+                           outline="", tags=(tag,))
+        if g and not past:
+            cv.create_text(x0 + cw / 2, y0 + chh - px(8), text=f"{g['price'] / 10000:.1f}만" if i18n.lang() != "ja"
+                           else (f"¥{g['price'] * i18n.FX['rate']:,.0f}" if i18n.FX.get("rate") else f"{g['price']/1000:.0f}k"),
+                           font=cfont(9, True), fill=self.INK[lvl], anchor="s", tags=(tag,))
+        cv.tag_bind(tag, "<Enter>", lambda _e: self._hover(iso, g, hol))
+        if g and not past:
+            cv.tag_bind(tag, "<Button-1>", lambda _e: webbrowser.open(
+                links.skyscanner(self.w["origin"], self.w["destination"], iso, g["ret"], self.w["adults"])))
+            cv.tag_bind(tag, "<Enter>", lambda _e: (self._hover(iso, g, hol), cv.configure(cursor="hand2")), add="+")
+            cv.tag_bind(tag, "<Leave>", lambda _e: cv.configure(cursor=""))
+
+    def _hover(self, iso, g, hol):
+        parts = [date_txt(iso)]
+        if g:
+            parts.append(f"{g['nights']}박 ({date_txt(g['ret'])} 귀국) · {g['price']:,.0f}원")
+        else:
+            parts.append("가격 정보 없음")
+        if hol:
+            parts.append(" · ".join(("한국 " if c == "KR" else "일본 ") + n for c, n in hol))
+        self.info.configure(text="   ".join(parts))
+
+
+class StatusPage(ctk.CTkFrame):
+    """One place to see whether everything works: app version / update, each source's success rate,
+    API usage, and when each watch was / will be checked."""
+    SOURCES = [("google", "구글 항공편"), ("skyscanner", "스카이스캐너"), ("naver", "네이버 항공권"), ("sales", "특가 공지 페이지")]
+
+    def __init__(self, app):
+        super().__init__(app.main, fg_color=BG)
+        self.app = app
+        self._usage = {"ts": 0, "serp": None, "apify": None}
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=28, pady=(26, 6))
+        label(head, "상태", 22, weight="bold").pack(side="left")
+        Btn(head, "새로 고침", lambda: self.refresh(force=True), width=110).pack(side="right")
+        self.body = SmoothScrollFrame(self, fg_color=BG)
+        self.body.pack(fill="both", expand=True, padx=18, pady=10)
+
+    def _section(self, title):
+        T(self.body, title, 11, MUTED, True, bg=BG).pack(anchor="w", padx=px(12), pady=px((16, 6)))
+        c = tk.Frame(self.body, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        c.pack(fill="x", padx=px(10))
+        return c
+
+    def refresh(self, force=False):
+        for c in self.body.winfo_children():
+            c.destroy()
+        app = self.app
+        # ---- app / update
+        box = self._section("앱")
+        r = tk.Frame(box, bg=CARD)
+        r.pack(fill="x", padx=px(16), pady=px(12))
+        info = app.update_info
+        T(r, f"버전 {VERSION}", 11, TEXT, True, bg=CARD).pack(side="left")
+        if info and updater.is_newer(info, VERSION):
+            T(r, f"   새 버전 {info['version']} 이 나왔어요", 10, GOOD, True, bg=CARD).pack(side="left")
+            Btn(r, "지금 업데이트", app.start_update, kind="primary", width=130).pack(side="right")
+        else:
+            T(r, "   최신 버전이에요" if info else "   업데이트 확인 중", 10, FAINT, bg=CARD).pack(side="left")
+            Btn(r, "업데이트 확인", app.check_update, width=120).pack(side="right")
+        self.l_upd = T(box, app.update_msg or "", 9, MUTED, bg=CARD)
+        if app.update_msg:
+            self.l_upd.pack(anchor="w", padx=px(16), pady=px((0, 10)))
+
+        # ---- sources
+        box = self._section("조회 사이트 · 최근 7일")
+        st = app.db.source_stats(7)
+        for key, name in self.SOURCES:
+            d = st.get(key)
+            r = tk.Frame(box, bg=CARD)
+            r.pack(fill="x", padx=px(16), pady=px(8))
+            T(r, name, 10, TEXT, True, bg=CARD, width=14).pack(side="left")
+            if not d:
+                T(r, "기록 없음", 10, FAINT, bg=CARD).pack(side="left")
+                continue
+            n = d["ok"] + d["fail"]
+            rate = d["ok"] / n * 100 if n else 0
+            col = GOOD if rate >= 90 else (WARN if rate >= 60 else BAD)
+            T(r, f"{rate:.0f}%", 10, col, True, bg=CARD, width=6).pack(side="left")
+            T(r, f"({d['ok']}/{n})", 9, FAINT, bg=CARD, width=10).pack(side="left")
+            T(r, f"마지막 성공 {ago(d['last_ok'])}" if d["last_ok"] else "성공 기록 없음", 9, MUTED, bg=CARD).pack(side="left")
+            if d["last_err"] and (not d["last_ok"] or d["last_err_ts"] > d["last_ok"] - 86400):
+                e = tk.Frame(box, bg=CARD)
+                e.pack(fill="x", padx=px(16), pady=px((0, 8)))
+                T(e, f"최근 오류 {ago(d['last_err_ts'])} · {d['last_err'][:140]}", 9, WARN if rate >= 60 else BAD,
+                  bg=CARD, wraplength=px(720)).pack(anchor="w", padx=px((10, 0)))
+
+        # ---- usage
+        box = self._section("API 사용량")
+        self.l_use = T(box, "확인 중...", 10, MUTED, bg=CARD)
+        self.l_use.pack(anchor="w", padx=px(16), pady=px(12))
+        self._load_usage(force)
+
+        # ---- watches
+        box = self._section("감시 일정")
+        for w in app.s.watches():
+            r = tk.Frame(box, bg=CARD)
+            r.pack(fill="x", padx=px(16), pady=px(7))
+            T(r, w["name"], 10, TEXT if w["enabled"] else FAINT, True, bg=CARD).pack(side="left")
+            last = app.db.last_run(w["id"])
+            if not w["enabled"]:
+                t = "꺼져 있음"
+            else:
+                iv = app.engine.effective_interval(w)
+                nxt = (last or 0) + iv * 3600 - time.time()
+                t = (f"마지막 확인 {ago(last)}" if last else "아직 확인 전") + \
+                    (f"  ·  다음 확인 약 {max(nxt, 0) / 3600:.1f}시간 후" if last else "")
+            T(r, t, 9, MUTED, bg=CARD).pack(side="right")
+
+    def _load_usage(self, force):
+        u = self._usage
+        if not force and time.time() - u["ts"] < 600 and u["ts"]:
+            self._show_usage()
+            return
+
+        def work():
+            try:
+                u["serp"] = self.app.engine.src.serp_left()
+            except Exception as e:  # noqa: BLE001
+                u["serp"] = f"확인 실패: {e}"
+            try:
+                u["apify"] = self.app.engine.src.apify_usage()
+            except Exception as e:  # noqa: BLE001
+                u["apify"] = f"확인 실패: {e}"
+            u["ts"] = time.time()
+            try:
+                self.after(0, self._show_usage)
+            except Exception:  # noqa: BLE001
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_usage(self):
+        u = self._usage
+        if not getattr(self, "l_use", None) or not self.l_use.winfo_exists():
+            return
+        g = u["serp"]
+        a = u["apify"]
+        gl = f"구글(SerpApi) 이번 달 남은 검색 {g}회 / 250" if isinstance(g, (int, float)) else f"구글(SerpApi) {g or '키 없음'}"
+        al = f"Apify 이번 달 사용 ${a:.2f} / $5" if isinstance(a, (int, float)) else f"Apify {a or '토큰 없음'}"
+        self.l_use.configure(text=gl + "\n" + al)
+
+
 class App(ctk.CTk):
     def __init__(self, minimized=False):
         ctk.set_appearance_mode("dark")
@@ -1962,6 +2287,8 @@ class App(ctk.CTk):
         self.sched = Scheduler(self.s, self.db, self.engine)
         UI["s"] = ctk.ScalingTracker.get_widget_scaling(self)
 
+        self.update_info = None
+        self.update_msg = ""
         self.frameless = (sys.platform == "win32" or os.environ.get("FAREHUNT_FRAMELESS") == "1") \
             and bool(self.s.get("custom_titlebar", True))
         self.maximized = False
@@ -1981,6 +2308,7 @@ class App(ctk.CTk):
         self._start_tray()
         self.sched.start()
         self.after(500, self._poll)
+        self.after(4000, self._update_tick)
         self.after(30000, self._tick)
         if minimized or self.s.get("start_minimized"):
             self.after(200, self.hide)
@@ -2009,7 +2337,7 @@ class App(ctk.CTk):
         self.main.pack(side="left", fill="both", expand=True)
 
         self.pages = {"감시 목록": WatchesPage(self), "특가 공지": SalesPage(self),
-                      "알림 기록": AlertsPage(self), "설정": SettingsPage(self)}
+                      "알림 기록": AlertsPage(self), "상태": StatusPage(self), "설정": SettingsPage(self)}
         self.nav = {}
         for name in self.pages:
             r = tk.Frame(side, bg=BG)
@@ -2049,11 +2377,67 @@ class App(ctk.CTk):
         self._lang_toggle(right).pack(side="right", padx=px((0, 14)), pady=px(7))
         left = tk.Frame(bar, bg=BG)
         left.pack(side="left", fill="both", expand=True)
+        self._title_left = left
         tk.Label(left, text=f"FAREHUNT  {VERSION}", font=F(8, True), fg=FAINT, bg=BG).pack(side="left", padx=px(16))
         for wdg in (bar, left) + tuple(left.winfo_children()):
             wdg.bind("<ButtonPress-1>", self._drag_start)
             wdg.bind("<B1-Motion>", self._drag_move)
             wdg.bind("<Double-Button-1>", lambda _e: self.toggle_max())
+
+    # ---------------------------------------------------------------- in-app update
+    def check_update(self, quiet=False):
+        def work():
+            try:
+                info = updater.latest()
+            except Exception as e:  # noqa: BLE001
+                info = None
+                if not quiet:
+                    self.update_msg = f"업데이트 확인 실패: {e}"
+            self.update_info = info or self.update_info
+            self.events.put(("update", {}))
+        if not quiet:
+            self.update_msg = "확인 중..."
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_tick(self):
+        self.check_update(quiet=True)
+        self.after(6 * 3600 * 1000, self._update_tick)
+
+    def _show_update_pill(self):
+        info = self.update_info
+        if getattr(self, "_upd_pill", None) and self._upd_pill.winfo_exists():
+            self._upd_pill.destroy()
+        if not (info and updater.is_newer(info, VERSION)):
+            return
+        self._upd_pill = tk.Label(self._title_left, text=f"새 버전 {info['version']} 업데이트 ›", font=F(8, True),
+                                  fg="#ffffff", bg="#16a34a", padx=px(10), pady=px(2), cursor="hand2")
+        self._upd_pill.pack(side="left", pady=px(8))
+        self._upd_pill.bind("<Button-1>", lambda _e: self.show("상태"))
+
+    def start_update(self):
+        info = self.update_info
+        if not info:
+            return
+        if not updater.can_self_update():
+            webbrowser.open(info["page"])
+            return
+        self.update_msg = "새 버전을 받는 중... 0%"
+        self.refresh_all()
+
+        def prog(p):
+            self.update_msg = f"새 버전을 받는 중... {p * 100:.0f}%"
+            self.events.put(("update_progress", {}))
+
+        def work():
+            try:
+                path = updater.download(info, prog)
+            except Exception as e:  # noqa: BLE001
+                self.update_msg = f"다운로드 실패: {e}"
+                self.events.put(("update", {}))
+                return
+            self.update_msg = "설치하고 다시 시작해요..."
+            self.events.put(("update_ready", {"path": path}))
+        threading.Thread(target=work, daemon=True).start()
 
     def _fx_tick(self):
         self._load_fx()
@@ -2386,6 +2770,23 @@ class App(ctk.CTk):
                 if kind == "fx":
                     self._load_fx(fetch=False)
                     self.refresh_all()
+                if kind == "update":
+                    self._show_update_pill()
+                    if self.current == "상태":
+                        self.pages["상태"].refresh()
+                if kind == "update_progress":
+                    p_ = self.pages["상태"]
+                    if getattr(p_, "l_upd", None) and p_.l_upd.winfo_exists():
+                        p_.l_upd.configure(text=self.update_msg)
+                        if not p_.l_upd.winfo_ismapped():
+                            p_.l_upd.pack(anchor="w", padx=px(16), pady=px((0, 10)))
+                if kind == "update_ready":
+                    try:
+                        updater.apply(data["path"])
+                        self.after(300, self.quit_app)
+                    except Exception as e:  # noqa: BLE001
+                        self.update_msg = f"설치 실패: {e}"
+                        self.pages["상태"].refresh()
         except queue.Empty:
             pass
         if changed and self.current in ("감시 목록", "알림 기록") and self.state() != "withdrawn":

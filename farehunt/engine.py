@@ -186,6 +186,11 @@ class Engine:
                 pass
 
     def _track(self, w, src_key, ok, err=""):
+        if src_key != "_run":
+            try:
+                self.db.add_source_event(src_key, ok, err)
+            except Exception:  # noqa: BLE001
+                pass
         k = (w["id"], src_key)
         if ok:
             self.fail_counts[k] = 0
@@ -875,8 +880,10 @@ class Engine:
             url = page["url"]
             try:
                 lines = self.src.sale_lines(url, kws)
+                self.db.add_source_event("sales", True)
             except SourceError as e:
                 self._log("__sales__", "warn", f"{page['name']}: {e}")
+                self.db.add_source_event("sales", False, f"{page['name']}: {e}")
                 continue
             known = self.db.sale_known(url)
             hashes = {sales.line_hash(l): l for l in lines}
