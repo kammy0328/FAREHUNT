@@ -13,6 +13,7 @@ SALES_ID = "__sales__"
 SUMMARY_ID = "__summary__"
 FEEDS_ID = "__feeds__"
 PATROL_ID = "__patrol__"
+EXPLORE_ID = "__explore__"
 
 
 class Scheduler(threading.Thread):
@@ -70,6 +71,8 @@ class Scheduler(threading.Thread):
                 self.db.log(PATROL_ID, "ok", msg)
                 for hit in self.engine.pop_patrol_hits():
                     self.run_now(hit)
+            elif wid == EXPLORE_ID:
+                self.db.log(EXPLORE_ID, "ok", self.engine.explore())
             elif wid == SUMMARY_ID:
                 try:
                     self.engine.daily_summary()
@@ -99,16 +102,15 @@ class Scheduler(threading.Thread):
                     if self.s.get("feeds_enabled", True) and self.due(self.db.last_run(FEEDS_ID),
                                                                      float(self.s.get("feeds_minutes", 10)) / 60):
                         self._run(FEEDS_ID)
+                    if self.s.get("explore_enabled", True) and self.due(self.db.last_run(EXPLORE_ID),
+                                                                       float(self.s.get("explore_hours", 24))):
+                        self._run(EXPLORE_ID)
                     if self.s.get("patrol_enabled", True) and self.due(self.db.last_run(PATROL_ID),
                                                                       float(self.s.get("patrol_minutes", 45)) / 60):
                         self._run(PATROL_ID)
                     if self.s.get("sale_pages") and self.due(self.db.last_run(SALES_ID),
                                                              float(self.s.get("sale_interval_hours", 3))):
                         self._run(SALES_ID)
-                try:
-                    self.engine.poll_feedback()
-                except Exception:  # noqa: BLE001
-                    pass
             except Exception as e:  # never let the loop die
                 self.db.log(None, "error", f"스케줄러 오류: {e}")
             self._stop.wait(self.tick)

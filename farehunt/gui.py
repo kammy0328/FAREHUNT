@@ -1547,6 +1547,8 @@ class WatchesPage(ctk.CTkFrame):
         self._imgs = []
         ws = self.app.s.watches()
         tot_g = sum(estimate_monthly(w, ws)["google"] for w in ws if w["enabled"])
+        if self.app.s.get("explore_enabled", True):
+            tot_g += int(30 * 24 / float(self.app.s.get("explore_hours", 24)))
         tot_a = sum(estimate_monthly(w, ws)["apify_usd"] for w in ws if w["enabled"])
         over = tot_g > SERPAPI_FREE or tot_a > 5
         self.l_usage.configure(
@@ -1825,6 +1827,42 @@ class SalesPage(ctk.CTkFrame):
             label(c, p["url"][:70], 11, MUTED).pack(side="left", padx=8)
             Btn(c, "삭제", lambda i=i: self._del(i), "danger", width=56).pack(side="right", padx=8)
             Btn(c, "열기", lambda u=p["url"]: webbrowser.open(u), width=56).pack(side="right")
+        self._explore_section()
+
+    def _explore_section(self):
+        """Cheapest destinations from each departure airport (Google Explore), cheapest-vs-usual first."""
+        eng = self.app.engine
+        origins = self.app.s.get("explore_origins") or ["ICN", "KIX", "NRT"]
+        T(self.list, "출발지 특가 탐색 · 어디로든 왕복 최저가 (1인)", 12, TEXT, True, bg=BG).pack(anchor="w", padx=px(14), pady=px((22, 2)))
+        T(self.list, "평소 가격은 그 목적지의 최근 기록 중앙값이에요. 3번 이상 기록된 곳부터 비교돼요. 누르면 구글에서 열려요.",
+          9, MUTED, bg=BG).pack(anchor="w", padx=px(14), pady=px((0, 6)))
+        for org in origins:
+            rows = eng.explore_snapshot(org)
+            name = eng.EXPLORE_ORIGINS.get(org, org)
+            c = tk.Frame(self.list, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+            c.pack(fill="x", padx=px(10), pady=px(4))
+            T(c, f"{name} 출발", 11, TEXT, True, bg=CARD).pack(anchor="w", padx=px(14), pady=px((10, 4)))
+            if not rows:
+                T(c, "아직 탐색 기록이 없어요 (하루 한 번, 출발지를 번갈아 확인해요)", 9, FAINT, bg=CARD).pack(anchor="w", padx=px(14), pady=px((0, 10)))
+                continue
+            rows.sort(key=lambda r: (-(r["pct"] or -99), r["price"]))
+            for r in rows[:8]:
+                f = tk.Frame(c, bg=CARD, cursor="hand2")
+                f.pack(fill="x", padx=px(14), pady=px(2))
+                T(f, f"{r.get('name', '')} ({r.get('country', '')})", 10, TEXT, True, bg=CARD, width=22).pack(side="left")
+                T(f, f"{r['price']:,.0f}원", 10, TEXT, True, bg=CARD, width=11).pack(side="left")
+                if r["pct"] is not None:
+                    col = GOOD if r["pct"] >= 15 else (MUTED if r["pct"] > -10 else BAD)
+                    txt = f"평소보다 {r['pct']:.0f}% 쌈" if r["pct"] >= 0 else f"평소보다 {-r['pct']:.0f}% 비쌈"
+                else:
+                    col, txt = FAINT, "기록 쌓는 중"
+                T(f, txt, 9, col, True, bg=CARD, width=16).pack(side="left")
+                T(f, f"{date_txt(r.get('dep', ''), r.get('ret', ''))}  ·  "
+                     f"{'직항' if not r.get('stops') else str(r['stops']) + '회 경유'} {r.get('airline', '')}", 9, MUTED,
+                  bg=CARD).pack(side="left")
+                for wdg in (f, *f.winfo_children()):
+                    wdg.bind("<Button-1>", lambda _e, u=r.get("link"): u and webbrowser.open(u))
+            tk.Frame(c, bg=CARD, height=px(8)).pack()
 
     def _toggle(self, i):
         pages = self.app.s.get("sale_pages")
@@ -1948,6 +1986,23 @@ class SettingsPage(ctk.CTkFrame):
         ctk.CTkCheckBox(f, text="네이버 빠른 순찰 (45분마다)", variable=self.v_patrol, font=font(12), fg_color=ACCENT,
                         hover_color=ACCENT_HI).pack(side="left", padx=(18, 0))
 
+        c = section("출발지 특가 탐색 (어디로든)",
+                    "고른 출발지에서 갈 수 있는 약 100곳의 왕복 최저가를 구글로 하루 한 번(출발지를 번갈아) 확인해요. "
+                    "어떤 목적지가 평소보다 25% 이상 싸지면 알려요. 기록이 3번 쌓인 목적지부터 판단해요. 구글 검색을 월 30회 정도 써요. "
+                    "커뮤니티 감시도 한국·일본 출발 항공권 특가 글을 함께 알려요.")
+        f = ctk.CTkFrame(c, fg_color="transparent")
+        f.pack(fill="x", padx=16, pady=(0, 12))
+        self.v_explore = ctk.BooleanVar(value=s.get("explore_enabled", True))
+        ctk.CTkCheckBox(f, text="켜기", variable=self.v_explore, font=font(12), fg_color=ACCENT,
+                        hover_color=ACCENT_HI).pack(side="left", padx=(0, 18))
+        cur_o = s.get("explore_origins") or ["ICN", "KIX", "NRT"]
+        self.v_origins = {}
+        for code, name in (("ICN", "서울"), ("KIX", "오사카"), ("NRT", "도쿄"), ("FUK", "후쿠오카")):
+            v = ctk.BooleanVar(value=code in cur_o)
+            self.v_origins[code] = v
+            ctk.CTkCheckBox(f, text=f"{name} 출발", variable=v, font=font(12), fg_color=ACCENT,
+                            hover_color=ACCENT_HI).pack(side="left", padx=(0, 12))
+
         c = section("클라우드 순찰 (PC가 꺼져 있어도)",
                     "GitHub가 30분마다 커뮤니티와 네이버를 확인해서 텔레그램으로 알려요. 무료예요. 처음 한 번만 설정하면 돼요: "
                     "① '설정값 복사' → ② 'GitHub 비밀값 열기'에서 이름 PATROL_CONFIG 로 붙여넣기 → "
@@ -2019,6 +2074,8 @@ class SettingsPage(ctk.CTkFrame):
             return
         s.set("start_minimized", self.v_min.get())
         s.set("feeds_enabled", self.v_feeds.get())
+        s.set("explore_enabled", self.v_explore.get())
+        s.set("explore_origins", [c_ for c_, v_ in self.v_origins.items() if v_.get()] or ["ICN"])
         s.set("patrol_enabled", self.v_patrol.get())
         if self.v_bar.get() != s.get("custom_titlebar", True):
             s.set("custom_titlebar", self.v_bar.get())
@@ -2316,22 +2373,6 @@ class StatusPage(ctk.CTkFrame):
         T(box, (f"채점 대기 {sc['pending']}건 · " if sc["pending"] else "") +
           "판정 뒤 7일이 지나야 채점돼요" + ("" if any_ else ". 기록이 쌓이면 판정을 얼마나 믿어도 되는지 보여줘요"),
           9, MUTED, bg=CARD).pack(anchor="w", padx=px(16), pady=px((10, 12)))
-
-        box = self._section("알림 피드백 (텔레그램 좋아요·별로)")
-        any_rule = False
-        for w in app.s.watches():
-            for rule in app.engine.mute_rules(w):
-                any_rule = True
-                r = tk.Frame(box, bg=CARD)
-                r.pack(fill="x", padx=px(16), pady=px(6))
-                T(r, f"{w['name']} · {rule['label']}", 10, TEXT, True, bg=CARD).pack(side="left")
-                T(r, f"   별로 {rule['down']} · 좋아요 {rule['up']} → 일반 특가 알림 생략 중", 9, MUTED, bg=CARD).pack(side="left")
-                Link(r, "해제", lambda w=w, rule=rule: (app.db.clear_votes(w["id"], rule["field"], rule["value"]),
-                                                       self.refresh()), ACCENT, ACCENT_HI, 9, True).pack(side="right")
-        if not any_rule:
-            T(box, "아직 생략 중인 알림 유형이 없어요. 텔레그램 알림의 '별로'를 같은 항공사에 2번 이상, 같은 출발 시간대에 3번 이상 누르면 "
-                   "그 유형의 일반 특가 알림을 줄여요. 역대급·오류 운임은 항상 알려요.",
-              9, MUTED, bg=CARD, wraplength=px(720)).pack(anchor="w", padx=px(16), pady=px(12))
 
         box = self._section("감시 일정")
         for w in app.s.watches():

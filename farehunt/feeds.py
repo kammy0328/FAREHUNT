@@ -141,3 +141,22 @@ def fetch(url: str, timeout: int = 20) -> list[dict]:
     if not items:
         raise SourceError("글 목록을 읽지 못했어요")
     return items
+
+
+ORIGIN_TERMS = {
+    "KR": ["seoul", "서울", "인천", "김포", "icn", "gmp", "incheon", "korea", "한국발"],
+    "JP": ["japan", "일본", "tokyo", "도쿄", "osaka", "오사카", "간사이", "fukuoka", "후쿠오카", "nagoya", "나고야",
+           "sapporo", "삿포로", "okinawa", "오키나와", "nrt", "hnd", "kix", "東京", "大阪", "日本"],
+}
+FLIGHTY = re.compile(r"(항공|비행|왕복|편도|항공권|티켓|flight|fare|round.?trip|one.?way|airline|airfare|nonstop|직항)", re.I)
+
+
+def match_origin(title: str, regions=("KR", "JP")) -> str | None:
+    """A cheap flight leaving Korea (Seoul) or Japan, to anywhere: returns the region it matched."""
+    text = title.lower()
+    if not (FLIGHTY.search(text) and FAREISH.search(text)):
+        return None
+    for reg in regions:
+        if _hit(text, set(ORIGIN_TERMS.get(reg, []))):
+            return reg
+    return None

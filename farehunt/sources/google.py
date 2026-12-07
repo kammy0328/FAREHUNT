@@ -139,3 +139,30 @@ def return_leg(api_key, origin, dest, depart, ret, departure_token, adults=1, no
         return None
     best = min(offers, key=lambda o: o.price)
     return best.extra["legs"][0]
+
+
+def explore(api_key, departure_id, currency="KRW", timeout=60) -> list[dict]:
+    """Google Travel Explore: the cheapest round trip from one airport to every destination
+    (Google picks the dates). One SerpApi search returns ~100 destinations."""
+    if not api_key:
+        raise SourceError("SerpApi 키가 설정되지 않았어요")
+    params = {"engine": "google_travel_explore", "departure_id": departure_id, "currency": currency,
+              "hl": "ko", "gl": "kr", "api_key": api_key}
+    try:
+        r = requests.get(ENDPOINT, params=params, timeout=timeout)
+        data = r.json()
+    except (requests.RequestException, ValueError) as e:
+        raise SourceError(f"SerpApi 탐색 실패: {e}") from e
+    if data.get("error"):
+        raise SourceError(f"SerpApi: {data['error']}")
+    out = []
+    for d in data.get("destinations") or []:
+        price = d.get("flight_price")
+        code = (d.get("destination_airport") or {}).get("code")
+        if not price or not code:
+            continue
+        out.append({"code": code, "name": d.get("name", ""), "country": d.get("country", ""),
+                    "price": float(price), "dep": d.get("start_date", ""), "ret": d.get("end_date", ""),
+                    "stops": d.get("number_of_stops"), "airline": d.get("airline", ""),
+                    "duration": d.get("flight_duration"), "link": d.get("link", "")})
+    return out

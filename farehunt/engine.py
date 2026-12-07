@@ -485,14 +485,9 @@ class Engine:
         legs0 = (best.extra.get("legs") or [{}])[0]
         airline = (legs0.get("airline") or best.airline or "").split(",")[0].strip()
         hour = hour_of(legs0.get("dep") or best.depart_time)
-        mute = self.muted(w, airline, hour) if verdict.tier == "deal" and not verdict.flag else None
         aid = self.db.add_alert(w["id"], key, verdict.tier, best.price, title, text, best.url)
         self.db.add_alert_meta(aid, w["id"], airline, hour, verdict.tier)
-        if mute:
-            self._log(w["id"], "ok", f"알림 생략 ({mute}, 👎 피드백 반영)")
-            return False
         self.on_event("alert", {"watch_id": w["id"], "tier": verdict.tier, "title": title, "url": best.url})
-        buttons = buttons + [[("👍 좋은 알림", f"cb:fb:1:{aid}"), ("👎 별로", f"cb:fb:0:{aid}")]]
         self._send(text, buttons=buttons)
         if verdict.flag == "error" and mega:
             self._urgent(text, buttons=buttons)
@@ -1179,16 +1174,20 @@ class Engine:
                 if iid in known:
                     continue
                 hits = feeds.match(it["title"], ws)
-                if not hits:
+                reg = None if hits else (feeds.match_origin(it["title"], self.s.get("explore_regions") or ("KR", "JP"))
+                                         if self.s.get("explore_enabled", True) else None)
+                if not hits and not reg:
                     continue
                 found += 1
                 urgent = feeds.is_urgent(it["title"])
                 for w_ in hits:
                     self.patrol_hits.add(w_["id"])
                     self.hot_until[w_["id"]] = time.time() + 24 * 3600
-                head = "🚨 <b>에러페어 제보</b>" if urgent else "🛰 <b>커뮤니티 특가 포착</b>"
-                text = (f"{head} · {html.escape(fd['name'])}\n{html.escape(it['title'])}\n\n"
-                        f"🔎 바로 확인: " + ", ".join(html.escape(w_["name"]) for w_ in hits))
+                head = "🚨 <b>에러페어 제보</b>" if urgent else ("🛰 <b>커뮤니티 특가 포착</b>" if hits else
+                                                             f"🌏 <b>{'한국' if reg == 'KR' else '일본'} 출발 특가 제보</b>")
+                text = f"{head} · {html.escape(fd['name'])}\n{html.escape(it['title'])}"
+                if hits:
+                    text += "\n\n🔎 바로 확인: " + ", ".join(html.escape(w_["name"]) for w_ in hits)
                 title = f"커뮤니티 특가 · {it['title'][:60]}"
                 self.db.add_alert("__feeds__", iid, "mega" if urgent else "sale", None, title, text, it.get("link"))
                 self.on_event("alert", {"watch_id": "__feeds__", "tier": "sale", "title": title, "url": it.get("link")})
@@ -1203,6 +1202,83 @@ class Engine:
         msg = f"커뮤니티 확인 완료, 관련 글 {found}건"
         self._log("__feeds__", "ok", msg)
         return msg
+
+    # ------------------------------------------------------------------ anywhere from Seoul / Japan
+    EXPLORE_ORIGINS = {"ICN": "서울", "KIX": "오사카", "NRT": "도쿄", "FUK": "후쿠오카"}
+    EXPLORE_RATIO = 0.75            # 25% under that destination's usual explore price
+    EXPLORE_ID = "__explore__"
+
+    def explore(self) -> str:
+        """One Google Travel Explore search (cheapest round trip to ~100 destinations), rotating through
+        the chosen departure airports. A destination clearly below its own usual price is reported."""
+        origins = [o for o in (self.s.get("explore_origins") or ["ICN", "KIX", "NRT"]) if o in self.EXPLORE_ORIGINS]
+        if not origins or not self.s.get("serpapi_key"):
+            return "탐색할 출발지나 구글 키가 없어요"
+        if not self.google_spare():
+            return "구글 무료 검색이 얼마 남지 않아 이번에는 건너뛰었어요"
+        i = int(self.s.get("explore_next", 0)) % len(origins)
+        self.s.set("explore_next", i + 1)
+        org = origins[i]
+        try:
+            rows = google.explore(self.s.get("serpapi_key"), org, self.s.get("currency") or "KRW")
+            self.db.add_source_event("google", True)
+        except SourceError as e:
+            self.db.add_source_event("google", False, f"탐색: {e}")
+            self._log(self.EXPLORE_ID, "warn", f"{self.EXPLORE_ORIGINS[org]} 출발 탐색: {e}")
+            return str(e)
+        found = []
+        for d in rows:
+            key = f"{org}-{d['code']}"
+            hist = self.db.history(self.EXPLORE_ID, key, "explore", days=60)
+            self.db.add_obs(self.EXPLORE_ID, key, "explore", d["price"], d["dep"], d["ret"], d["link"], d)
+            if len(hist) < 3:
+                continue
+            med = statistics.median(h["price"] for h in hist)
+            an = detector.anomaly(d["price"], hist, med, min(h["price"] for h in hist))
+            if not (d["price"] <= med * self.EXPLORE_RATIO or (an and an["kind"] == "error")):
+                continue
+            last = self.db.last_alert(self.EXPLORE_ID, key)
+            if last and time.time() - last["ts"] < 7 * 86400 and d["price"] > (last["price"] or 0) * 0.95:
+                continue
+            found.append((d, med, an))
+        found.sort(key=lambda x: x[0]["price"] / x[1])
+        for d, med, an in found[:5]:
+            pct = (1 - d["price"] / med) * 100
+            head = "🚨 <b>오류 운임 의심</b>" if an and an["kind"] == "error" else "🌏 <b>출발지 특가</b>"
+            stops = "직항" if not d.get("stops") else f"{d['stops']}회 경유"
+            text = (f"{head} · {self.EXPLORE_ORIGINS[org]} 출발\n✈️ {html.escape(d['name'])} ({html.escape(d['country'])}) "
+                    f"{d['code']}\n💰 <b>{fmt(d['price'])}</b> 왕복 1인 · 평소보다 {pct:.0f}% 쌈 (평소 {fmt(med)})\n"
+                    f"📅 {day_txt(d['dep'])} ~ {day_txt(d['ret'])} · {stops} {html.escape(d.get('airline') or '')}")
+            title = f"{self.EXPLORE_ORIGINS[org]} → {d['name']} {fmt(d['price'])}"
+            self.db.add_alert(self.EXPLORE_ID, f"{org}-{d['code']}", "deal", d["price"], title, text, d["link"])
+            self.on_event("alert", {"watch_id": self.EXPLORE_ID, "tier": "deal", "title": title, "url": d["link"]})
+            self._send(text, d["link"], "구글에서 보기")
+            if an and an["kind"] == "error":
+                self._urgent(text, d["link"], "구글에서 보기")
+            if self.s.get("toast", True):
+                try:
+                    notify.toast(title, f"평소보다 {pct:.0f}% 쌈", d["link"], self.icon_path)
+                except Exception:  # noqa: BLE001
+                    pass
+        msg = f"{self.EXPLORE_ORIGINS[org]} 출발 {len(rows)}곳 확인, 특가 {len(found)}건"
+        self._log(self.EXPLORE_ID, "ok", msg)
+        return msg
+
+    def explore_snapshot(self, org: str) -> list[dict]:
+        """Latest explore prices from one airport with each destination's usual price (for the app)."""
+        rows = self.db._all("SELECT key, price, ts, detail FROM observations WHERE watch_id=? AND source='explore' "
+                            "AND key LIKE ? AND ts>=? ORDER BY ts", (self.EXPLORE_ID, f"{org}-%", time.time() - 60 * 86400))
+        by: dict = {}
+        for r in rows:
+            by.setdefault(r["key"], []).append(r)
+        out = []
+        for k, rs in by.items():
+            last = rs[-1]
+            d = json.loads(last["detail"]) if last["detail"] else {}
+            med = statistics.median(x["price"] for x in rs[:-1]) if len(rs) >= 4 else None
+            out.append(dict(d, price=last["price"], ts=last["ts"], usual=med,
+                            pct=((1 - last["price"] / med) * 100) if med else None))
+        return out
 
     # ------------------------------------------------------------------ quick patrol (free)
     PATROL_DROP = 0.92      # 8% under the last confirmed best -> run the full check now

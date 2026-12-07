@@ -72,10 +72,13 @@ def check_feeds(cfg, st):
                 if iid in known:
                     continue
                 hits = feeds.match(it["title"], watches)
-                if hits:
-                    head = "🚨 <b>에러페어 제보</b>" if feeds.is_urgent(it["title"]) else "🛰 <b>커뮤니티 특가 포착</b>"
-                    send(f"{head} · {html.escape(fd['name'])}\n{html.escape(it['title'])}\n\n관련: "
-                         + ", ".join(html.escape(w["name"]) for w in hits), it.get("link"), "글 열기")
+                reg = None if hits else feeds.match_origin(it["title"], cfg.get("explore_regions") or ("KR", "JP"))
+                if hits or reg:
+                    head = "🚨 <b>에러페어 제보</b>" if feeds.is_urgent(it["title"]) else (
+                        "🛰 <b>커뮤니티 특가 포착</b>" if hits else f"🌏 <b>{'한국' if reg == 'KR' else '일본'} 출발 특가 제보</b>")
+                    send(f"{head} · {html.escape(fd['name'])}\n{html.escape(it['title'])}"
+                         + ("\n\n관련: " + ", ".join(html.escape(w["name"]) for w in hits) if hits else ""),
+                         it.get("link"), "글 열기")
         seen[fd["url"]] = list(dict.fromkeys(ids + list(known)))[:300]
 
 

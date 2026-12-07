@@ -818,3 +818,29 @@ def test_cold_start_bait_holiday_tune_feedback(env):
     rule = eng.mute_rules(w)[0]
     db.clear_votes(w["id"], rule["field"], rule["value"])
     assert not eng.muted(w, "피치항공", 15)
+
+
+def test_explore_and_origin_posts(env):
+    from farehunt import feeds
+    assert feeds.match_origin("[티웨이] 인천-다낭 왕복 15만원 특가") == "KR"
+    assert feeds.match_origin("Tokyo, Japan to Honolulu for only $280 roundtrip") == "JP"
+    assert feeds.match_origin("서울우유 1L 2,000원") is None
+    assert feeds.match_origin("[Amazon.jp] SSD 1TB (jpy 20,908)") is None
+    s, db, fake, eng, sent, opened = env
+    s.set("serpapi_key", "k")
+    s.set("explore_origins", ["ICN"])
+    import farehunt.engine as E
+    prices = iter([300000, 310000, 305000, 200000])
+    orig = E.google.explore
+    E.google.explore = lambda key, org, cur="KRW": [{"code": "BKK", "name": "방콕", "country": "태국", "price": next(prices),
+                                                     "dep": "2027-03-01", "ret": "2027-03-06", "stops": 0, "airline": "X",
+                                                     "duration": 300, "link": "http://g"}]
+    try:
+        for _ in range(3):
+            eng.explore()
+        n0 = len(sent)
+        eng.explore()                                   # 200k vs ~305k usual -> alert
+        assert len(sent) == n0 + 1 and "방콕" in sent[-1][2]
+        assert eng.explore_snapshot("ICN")[0]["pct"] > 30
+    finally:
+        E.google.explore = orig
