@@ -1174,3 +1174,52 @@ def test_flight_sig_without_numbers():
     o2 = Offer("google", 1, "2027-02-07", "", extra={"legs": [make_leg(airline="진에어", flight="LJ 281",
                                                                        dep="2027-02-07T07:40")]})
     assert Engine.flight_sig(o2) == "LJ281@2027-02-07"
+
+
+def test_relax_suggestion(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ""]], include_bag=False, outbound_hours=[9, 16],
+                  return_hours=None, sources={"google": True, "skyscanner": False, "naver": False})
+
+    def g(ww, d, r):
+        return [Offer("google", 200000, d, r, url="a", depart_time=f"{d}T10:00"),
+                Offer("google", 150000, d, r, url="b", depart_time=f"{d}T07:30", airline="피치항공")], {}
+    monkeypatch.setattr(fake, "google", g)
+    eng.check_watch(w)
+    d_ = json.loads(db.latest_best_key(w["id"], f"{dep}|")["detail"])
+    assert d_["price"] == 200000
+    assert d_["relax"]["save"] == 50000 and "가는 편을 7시대" in d_["relax"]["text"]
+
+
+def test_extra_fees_change_best(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    from farehunt import baggage
+    s.set("extra_fees", baggage.text_to_fees("트립닷컴 = 15000 예약당\n# 메모\n진에어 = 5,000원 편도당"))
+    assert baggage.fees_to_text(s.get("extra_fees")).splitlines()[0] == "트립닷컴 = 15000 예약당"
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ""]], include_bag=False, outbound_hours=None,
+                  return_hours=None, sources={"google": True, "skyscanner": False, "naver": False})
+
+    def g(ww, d, r):
+        return [Offer("google", 100000, d, r, url="a", agent="Trip.com 트립닷컴"),
+                Offer("google", 108000, d, r, url="b", agent="대한항공", airline="대한항공")], {}
+    monkeypatch.setattr(fake, "google", g)
+    eng.check_watch(w)
+    d_ = json.loads(db.latest_best_key(w["id"], f"{dep}|")["detail"])
+    assert d_["price"] == 108000 and d_["agent"] == "대한항공"
+
+
+def test_fuel_parse_and_advice():
+    from farehunt import fuel
+    page = ("<td>~ 499</td><td>인천-선양, 후쿠오카</td><td>55,600원</td><td>50,800원</td>"
+            "<td>500 ~ 999</td><td>인천-나리타, 오사카 / 김포-하네다</td><td>76,000원</td><td>69,500원</td>")
+    got = fuel.parse(page)
+    assert got == {"short": (55600, 50800), "japan": (76000, 69500)}
+    info = {"month": "2027-01", "japan": [69500, 76000], "short": [50800, 55600]}
+    a = fuel.advice(info, "OSA", True, dt.date(2026, 12, 20))
+    assert a["up"] and a["per_person"] == 13000 and "12/31까지" in a["text"]
+    assert fuel.advice(info, "OSA", True, dt.date(2027, 1, 2)) is None
+    down = fuel.advice({"month": "2027-01", "japan": [76000, 69500]}, "OSA", False, dt.date(2026, 12, 20))
+    assert not down["up"] and "1/1 이후" in down["text"]
+    assert fuel.notice_url(dt.date(2027, 1, 1)).endswith("/2027/2701-infuel")

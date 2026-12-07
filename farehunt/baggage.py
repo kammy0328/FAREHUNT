@@ -153,3 +153,30 @@ def text_to_table(text: str, old: list[dict]) -> list[dict]:
             row["fee_jp"] = f"{amt:g} {cur}"
         out.append(row)
     return out
+
+
+# ---------------------------------------------------------------- extra costs at checkout (Settings table)
+PER_WORDS = {"leg": "편도당", "booking": "예약당", "all": "모든 예약"}
+
+
+def fees_to_text(table: list[dict]) -> str:
+    return "\n".join(f"{r['name']} = {r['fee']} {PER_WORDS.get(r.get('per'), '예약당')}" for r in table or [])
+
+
+def text_to_fees(text: str) -> list[dict]:
+    """'트립닷컴 = 10000 예약당' (seller's fee per person) / '제주항공 = 8000 편도당' (airline fee per flight,
+    e.g. seat selection) / '카드 = 3000 모든 예약'."""
+    out = []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if "=" not in ln:
+            raise ValueError(f"'{ln}' 형식이 맞지 않아요 (예: 트립닷컴 = 10000 예약당)")
+        name, rest = ln.split("=", 1)
+        m = re.fullmatch(r"\s*([\d,]+)\s*원?\s*(편도당|예약당|모든 예약|모든예약)?\s*", rest)
+        if not name.strip() or not m:
+            raise ValueError(f"'{ln}' 형식이 맞지 않아요 (예: 트립닷컴 = 10000 예약당)")
+        per = {"편도당": "leg", "모든 예약": "all", "모든예약": "all"}.get(m.group(2) or "", "booking")
+        out.append({"name": name.strip(), "fee": int(m.group(1).replace(",", "")), "per": per})
+    return out

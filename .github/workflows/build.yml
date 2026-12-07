@@ -26,6 +26,10 @@ jobs:
       - name: Unit tests
         run: python -m pytest -q
 
+      - name: Fuel surcharge notice reachable (info only)
+        continue-on-error: true
+        run: python -c "import datetime as dt; from farehunt import fuel; print('this month', fuel.fetch(dt.date.today().replace(day=1)))"
+
       - name: Build exe
         run: >
           pyinstaller FAREHUNT.py --onefile --windowed --name FAREHUNT
@@ -74,6 +78,7 @@ jobs:
         run: |
           $p = Start-Process -FilePath distdir\FAREHUNT\FAREHUNT.exe -ArgumentList "--selftest" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "selftest (onedir) failed: $($p.ExitCode)" }
+          Get-Content "$env:TEMP\farehunt_selftest.txt" -ErrorAction SilentlyContinue
 
       - name: Build installer
         shell: pwsh

@@ -14,7 +14,7 @@ from . import airlines, alt_airports, places, baggage, chart, detector, feeds, l
 from .config import calendar_donor, SKY_FIXED_EVERY_H, NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
-from .sources.base import hour_of, Offer, SourceError, passes_time_filter
+from .sources.base import hour_of, in_range, Offer, SourceError, passes_time_filter
 
 SOURCE_NAMES = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
 FAULT_ID = "__fault__"
@@ -171,6 +171,7 @@ class Engine:
         self._alt_cache: dict[tuple, tuple[float, dict | None]] = {}
         self._party_cache: dict[tuple, tuple[float, dict | None]] = {}
         self._sky_cache: dict[tuple, tuple[float, list]] = {}
+        self._rejected: dict[tuple, list] = {}     # (watch, dep, ret) -> offers the watch's conditions excluded
         self._prog: dict[str, dict] = {}           # watch id -> {"done", "total"} while a check runs
         self._live_min: dict[str, dict] = {}       # watch id -> cheapest offer seen so far in this check     # fixed dates: Skyscanner reused for a day
         self._apify_cache: tuple[float, float | None] = (0.0, None)
@@ -375,6 +376,8 @@ class Engine:
         offers, insights, errors = [], {}, []
         srcs = w.get("sources", {})
         oh, rh = w.get("outbound_hours"), w.get("return_hours")
+        if not w.get("_late"):
+            self._rejected.pop((w["id"], dep, ret), None)
         for key in ("google", "skyscanner", "naver"):
             if not srcs.get(key):
                 continue
@@ -386,7 +389,10 @@ class Engine:
                 ts, cached = self._sky_cache.get(ck, (0, None))
                 if cached is not None and time.time() - ts < SKY_FIXED_EVERY_H * 3600:
                     reuse = [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in cached]   # reuse, saves Apify
-                    reuse = [x for x in reuse if passes_time_filter(x, oh, rh)]
+                    if not w.get("_late"):
+                        self._rejected.setdefault((w["id"], dep, ret), []).extend(
+                            x for x in reuse if not passes_time_filter(x, oh, rh) or (w["nonstop_only"] and x.stops))
+                    reuse = [x for x in reuse if passes_time_filter(x, oh, rh) and not (w["nonstop_only"] and x.stops)]
                     offers += reuse
                     self._step(w, f"{SOURCE_NAMES[key]} {route}: 오늘 받은 결과 재사용 ({len(reuse)}개)")
                     self._live(w, reuse, key)
@@ -400,6 +406,9 @@ class Engine:
                     o = getattr(self.src, key)(w, dep, ret)
                 if key == "skyscanner" and w.get("mode") == "fixed":
                     self._sky_cache[ck] = (time.time(), [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in o])
+                if not w.get("_late"):
+                    self._rejected.setdefault((w["id"], dep, ret), []).extend(
+                        x for x in o if not passes_time_filter(x, oh, rh) or (w["nonstop_only"] and x.stops))
                 o = [x for x in o if passes_time_filter(x, oh, rh)]
                 if w["nonstop_only"]:
                     o = [x for x in o if not x.stops]
@@ -424,6 +433,7 @@ class Engine:
             offers, insights, errors = self._collect_once(w, dep, ret)
             self._enrich(offers)
             self._apply_bags(w, offers)
+            self._apply_extras(w, offers)
             self.mark_suspects(offers)
             return offers, insights, errors
         same_day = dict(w, return_hours=[int(rh[0]), 23])
@@ -431,7 +441,7 @@ class Engine:
         nxt = (dt.date.fromisoformat(ret) + dt.timedelta(days=1)).isoformat()
         src = w.get("sources", {})
         # free Naver when it is on; Skyscanner (small search) only as a fallback
-        late = dict(w, return_hours=[0, int(rh[1])], _sky_max=NEXT_DAY_SKY_RESULTS,
+        late = dict(w, return_hours=[0, int(rh[1])], _sky_max=NEXT_DAY_SKY_RESULTS, _late=True,
                     sources={"naver": True} if src.get("naver") else {"skyscanner": bool(src.get("skyscanner"))})
         if any(late["sources"].values()):
             o2, _, e2 = self._collect_once(late, dep, nxt)
@@ -441,6 +451,7 @@ class Engine:
             errors += [f"{e} (다음날 새벽편)" for e in e2]
         self._enrich(offers)
         self._apply_bags(w, offers)
+        self._apply_extras(w, offers)
         self.mark_suspects(offers)
         return offers, insights, errors
 
@@ -566,6 +577,12 @@ class Engine:
                 lines.append(f"⏳ {html.escape(sl['prev_text'])}")
         if ex.get("deadline"):
             lines.append(f"📆 {ex['deadline']['text']}")
+        if ex.get("fuel"):
+            lines.append(f"⛽ {ex['fuel']['text']}")
+        if ex.get("relax"):
+            lines.append(f"🔓 조건 완화: {html.escape(ex['relax']['text'])}")
+        if best.extra.get("fees"):
+            lines.append(f"🧾 결제 단계 추가 비용 포함: {html.escape(best.extra['fees_txt'])}")
         if ex.get("drop_prob"):
             lines.append(f"🎲 {ex['drop_prob']['text']} ({ex['drop_prob']['basis']})")
         if ex.get("alt"):
@@ -611,6 +628,116 @@ class Engine:
         if mega and not opened_early and w.get("auto_open_on_mega", True) and best.url:
             notify.open_url(best.url)
         return True
+
+    # ------------------------------------------------------------------ what a looser condition would save
+    RELAX_MIN_WON, RELAX_MIN_PCT = 15000, 0.07
+
+    def _relax(self, w, dep, ret, best: Offer) -> dict | None:
+        """Among the flights the watch's own conditions excluded (time windows, nonstop only), is one
+        much cheaper? Costs nothing: uses the results already fetched for this check."""
+        rej = self._rejected.get((w["id"], dep, ret)) or []
+        if not rej or not best:
+            return None
+        rej = [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in rej
+               if not x.extra.get("self_transfer")]
+        self._enrich(rej)
+        self._apply_bags(w, rej)
+        self.mark_suspects(rej)
+        rej = [x for x in rej if not x.extra.get("suspect")]
+        if not rej:
+            return None
+        oh, rh = w.get("outbound_hours"), w.get("return_hours")
+        need = max(self.RELAX_MIN_WON, best.price * self.RELAX_MIN_PCT)
+        o = min(rej, key=lambda x: x.price)
+        save = best.price - o.price
+        if save < need:
+            return None
+        why = []
+        h1, h2 = hour_of(o.depart_time), hour_of(o.return_time) if o.return_date else None
+        if h1 is not None and not in_range(h1, oh):
+            why.append(f"가는 편을 {h1}시대 출발까지 넓히면")
+        if h2 is not None and not in_range(h2, rh):
+            why.append(f"오는 편을 {h2}시대 출발까지 넓히면")
+        if w.get("nonstop_only") and o.stops:
+            why.append(f"경유 {o.stops}회를 허용하면")
+        if not why:
+            return None
+        legs = o.extra.get("legs") or []
+        fl = " / ".join((l.get("flight") or l.get("airline") or "") for l in legs) or o.airline
+        return {"save": save, "price": o.price, "url": o.url, "flight": fl, "source": o.source,
+                "text": " · ".join(why) + f" {fmt(o.price)} ({save:,.0f}원 저렴)" + (f" · {fl}" if fl else "")}
+
+    # ------------------------------------------------------------------ extra costs at checkout
+    def _apply_extras(self, w, offers: list[Offer]):
+        """Fees that only show up at checkout (agency booking fee, seat selection ...) from the table in
+        Settings: added to the price so sellers are compared by what is really paid."""
+        table = self.s.get("extra_fees") or []
+        if not table:
+            return
+        for o in offers:
+            if "fees" in o.extra:
+                continue
+            total, parts = 0, []
+            legs = 2 if o.return_date else 1
+            names = [n for n in (o.extra.get("leg_airlines") or []) if n] or [(o.airline or "").split(",")[0].strip()]
+            for row in table:
+                key = row["name"].lower()
+                if row.get("per") == "leg":       # airline fee per flight (seat selection etc.)
+                    n = sum(1 for a in (names + names[:1] * legs)[:legs] if a and (key in a.lower() or a.lower() in key))
+                elif row.get("per") == "all":     # e.g. card fee on every booking
+                    n = 1
+                else:                             # per booking, matched on the seller's name
+                    n = 1 if key and key in (o.agent or "").lower() else 0
+                if n:
+                    total += int(row["fee"]) * n
+                    parts.append(f"{row['name']} {int(row['fee']) * n:,}원")
+            if total:
+                o.extra["fees"] = total
+                o.extra["fees_txt"] = ", ".join(parts)
+                o.price += total
+
+    # ------------------------------------------------------------------ fuel surcharge
+    def check_fuel(self) -> str:
+        """Once a day from the 10th: has next month's fuel surcharge been announced?"""
+        from . import fuel
+        t = today()
+        nm = fuel.next_month(t)
+        info = self.s.get("fuel_info") or {}
+        if info.get("manual"):
+            return "유류할증료: 직접 입력한 값 사용"
+        if info.get("month") == nm.strftime("%Y-%m"):
+            return "유류할증료: 다음 달 공지 확인됨"
+        if t.day < 10:
+            return "유류할증료: 다음 달 공지 전"
+        try:
+            got = fuel.fetch(nm)
+        except fuel.Unavailable as e:
+            self.db.add_source_event("fuel", str(e) == "아직 공지 전", str(e))
+            return f"유류할증료: {e}"
+        info = {"month": nm.strftime("%Y-%m"), "url": fuel.notice_url(nm), "ts": time.time(),
+                **{k: list(v) for k, v in got.items()}}
+        self.s.set("fuel_info", info)
+        self.db.add_source_event("fuel", True)
+        lines = []
+        for w in self.s.watches():
+            if not w.get("enabled") or w.get("archived") or baggage.in_japan(w["origin"]):
+                continue
+            adv = fuel.advice(info, w["destination"], True, t)
+            if adv:
+                lines.append(f"• {html.escape(w['name'])}: {adv['text']}")
+        if lines:
+            self._send("⛽ <b>다음 달 유류할증료 공지</b>\n" + "\n".join(lines), url=info["url"], button="공지 보기")
+        self.on_event("fuel", {})
+        return "유류할증료: 다음 달 공지 반영" + (f" ({len(lines)}개 감시에 알림)" if lines else "")
+
+    def _fuel(self, w, ret) -> dict | None:
+        if baggage.in_japan(w.get("_o0") or w["origin"]):
+            return None                # tickets starting in Japan are priced in yen on a 2-month cycle
+        try:
+            from . import fuel
+            return fuel.advice(self.s.get("fuel_info"), w.get("_d0") or w["destination"], bool(ret), today())
+        except Exception:  # noqa: BLE001
+            return None
 
     # ------------------------------------------------------------------ buy-by date / fare buckets
     @staticmethod
@@ -866,6 +993,8 @@ class Engine:
             detail["drop_prob"] = detector.drop_probability(self.db.obs_with_depart(w["id"]), best.price, days_left, daily)
             detail["weekday"] = self._weekday(w)
             detail["deadline"] = self._deadline(dep, ret)
+            detail["relax"] = self._relax(w, dep, ret, best)
+            detail["fuel"] = self._fuel(w, ret)
             try:
                 prev_d = json.loads(prev_row["detail"]) if prev_row and prev_row.get("detail") else None
             except ValueError:
@@ -988,6 +1117,8 @@ class Engine:
             detail["weekday"] = self._weekday(w)
             if rt.depart_date:
                 detail["deadline"] = self._deadline(rt.depart_date, rt.return_date)
+                detail["relax"] = self._relax(w, d, r, rt)
+                detail["fuel"] = self._fuel(w, rt.return_date)
             try:
                 prev_d = json.loads(prev_row["detail"]) if prev_row and prev_row.get("detail") else None
             except ValueError:
@@ -1061,7 +1192,7 @@ class Engine:
         if best is rt and rt is not None:
             row = self.db.latest_best_key(w["id"], key)
             try:
-                fx = {k: v_ for k, v_ in json.loads(row["detail"]).items() if k in ("selling", "deadline")} if row else None
+                fx = {k: v_ for k, v_ in json.loads(row["detail"]).items() if k in ("selling", "deadline", "relax", "fuel")} if row else None
             except (ValueError, TypeError):
                 fx = None
         fired = self._fire(w, key, v, best, per, extra, combo, extras=fx)

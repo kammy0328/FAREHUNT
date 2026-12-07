@@ -108,6 +108,12 @@ class Scheduler(threading.Thread):
                     if time.time() - float(self.s.get("last_archive", 0)) > 6 * 3600:
                         self.s.set("last_archive", time.time())
                         self.archive_past()
+                    if time.time() - float(self.s.get("last_fuel", 0)) > 86400:
+                        self.s.set("last_fuel", time.time())
+                        try:
+                            self.db.log("__app__", "ok", self.engine.check_fuel())
+                        except Exception as e:  # noqa: BLE001
+                            self.db.log("__app__", "warn", f"유류할증료 확인 실패: {e}")
                     if time.time() - float(self.s.get("last_compact", 0)) > 86400:
                         self.s.set("last_compact", time.time())
                         try:

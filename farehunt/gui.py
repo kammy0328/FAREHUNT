@@ -20,7 +20,9 @@ from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERS
 from .db import DB
 from .engine import Engine, fmt
 from .links import all_links
-from . import airlines, anim, fx, holidays_kr_jp, i18n, links, places, popup, updater
+from . import airlines, anim, fonts, fx, holidays_kr_jp, i18n, links, places, popup, updater
+
+fonts.load()
 from .pickers import DateRangePicker, PlacePicker
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
@@ -59,7 +61,8 @@ UI_FAMILIES = {"Malgun Gothic", "Yu Gothic UI", "Noto Sans CJK KR", "Noto Sans C
 
 
 def font(size=13, weight="normal"):
-    f = ctk.CTkFont(family=FAM, size=size, weight=weight)
+    fam, wt = fonts.family(weight == "bold", FAM)
+    f = ctk.CTkFont(family=fam, size=size, weight=wt)
     _CTK_FONTS.append(weakref.ref(f))
     if len(_CTK_FONTS) > 4000:
         _CTK_FONTS[:] = [r for r in _CTK_FONTS if r() is not None]
@@ -189,6 +192,93 @@ class SmallBtn(ctk.CTkButton):
                          width=max(44, 12 * len(text) + 14), font=font(11, "bold"), **styles[kind])
 
 
+class RoundCard(tk.Frame):
+    """A rounded, hairline-bordered card whose inside is a plain (fast) tk.Frame.
+    pack() places the rounded shell; children go into the card itself."""
+
+    def __init__(self, parent, radius=12, bg=None):
+        bg = bg or CARD
+        self.outer = ctk.CTkFrame(parent, fg_color=bg, corner_radius=radius, border_width=1, border_color=LINE)
+        super().__init__(self.outer, bg=bg)
+        tk.Frame.pack(self, fill="both", expand=True, padx=6, pady=5)
+
+    def pack(self, **kw):
+        self.outer.pack(**kw)
+
+
+class Segment(tk.Canvas):
+    """Segmented control with a highlight that slides to the chosen option."""
+
+    def __init__(self, parent, values, value=None, command=None, variable=None, bg=None, size=9):
+        self.values, self.command, self.variable = list(values), command, variable
+        self.value = (variable.get() if variable is not None else value) or self.values[0]
+        self._bg = bg or BG
+        self._f = cfont(size, True)
+        self._padx, self._h = px(16), self._f.metrics("linespace") + px(14)
+        self._ws = [self._f.measure(i18n.tr(v)) + 2 * self._padx for v in self.values]
+        super().__init__(parent, width=sum(self._ws) + px(6), height=self._h + px(6), bg=self._bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._x = self._target_x()
+        self._job = None
+        self._draw()
+        self.bind("<Button-1>", self._click)
+
+    def _target_x(self):
+        return px(3) + sum(self._ws[:self.values.index(self.value)])
+
+    def _rr(self, x1, y1, x2, y2, r, **kw):
+        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+               x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        return self.create_polygon(pts, smooth=True, **kw)
+
+    def _draw(self):
+        self.delete("all")
+        W, H = int(self["width"]), int(self["height"])
+        self._rr(0, 0, W - 1, H - 1, px(9), fill=PANEL, outline=LINE)
+        i = self.values.index(self.value)
+        self._thumb = self._rr(self._x, px(3), self._x + self._ws[i], px(3) + self._h, px(7), fill=ACCENT, outline="")
+        x = px(3)
+        self._texts = []
+        for v, w in zip(self.values, self._ws):
+            self._texts.append(self.create_text(x + w / 2, px(3) + self._h / 2, text=v, font=self._f,
+                                                fill="#ffffff" if v == self.value else MUTED))
+            x += w
+
+    def _click(self, e):
+        x = px(3)
+        for v, w in zip(self.values, self._ws):
+            if x <= e.x < x + w:
+                if v != self.value:
+                    self.set(v, True)
+                return
+            x += w
+
+    def get(self):
+        return self.value
+
+    def set(self, v, notify=False):
+        if v not in self.values:
+            return
+        self.value = v
+        if self.variable is not None:
+            self.variable.set(v)
+        start, end = self._x, self._target_x()
+        steps = max(1, 170 // anim.FRAME_MS)
+        if self._job:
+            self.after_cancel(self._job)
+
+        def step(i=1):
+            self._x = start + (end - start) * anim.ease_out(i / steps)
+            try:
+                self._draw()
+            except tk.TclError:
+                return
+            self._job = self.after(anim.FRAME_MS, step, i + 1) if i < steps else None
+        step()
+        if notify and self.command:
+            self.after(180, lambda: self.command(v))
+
+
 def label(master, text, size=13, color=TEXT, weight="normal", **kw):
     return ctk.CTkLabel(master, text=text, font=font(size, weight), text_color=color, **kw)
 
@@ -199,6 +289,18 @@ def entry(master, value="", width=200, placeholder="", show=None):
     if value not in (None, ""):
         e.insert(0, str(value))
     return e
+
+
+class _LazyPages(dict):
+    """name -> page, built on first use."""
+
+    def __init__(self, app, classes):
+        super().__init__()
+        self.app, self.classes, self.names, self.built = app, classes, list(classes), self
+
+    def __missing__(self, name):
+        self[name] = page = self.classes[name](self.app)
+        return page
 
 
 # ====================================================================== watch editor
@@ -267,10 +369,8 @@ class WatchEditor(ctk.CTkToplevel):
         # ---------------- when
         s = section("언제?")
         self.mode = ctk.StringVar(value="상시 감시" if w["mode"] == "flex" else "날짜 지정")
-        ctk.CTkSegmentedButton(s, values=["날짜 지정", "상시 감시"], variable=self.mode,
-                               command=lambda _: self._toggle_mode(), font=font(12, "bold"), height=34,
-                               selected_color=ACCENT, selected_hover_color=ACCENT_HI,
-                               unselected_color=CARD_HI, unselected_hover_color=LINE).pack(anchor="w")
+        Segment(s, ["날짜 지정", "상시 감시"], variable=self.mode, command=lambda _: self._toggle_mode(),
+                bg=CARD).pack(anchor="w")
         self.when = ctk.CTkFrame(s, fg_color="transparent")
         self.when.pack(fill="x", pady=(10, 0))
 
@@ -320,6 +420,8 @@ class WatchEditor(ctk.CTkToplevel):
                 SmallBtn(pf, name, lambda a=a, b=b, v=val: (a.set(f"{v[0]}시" if v else "상관없음"),
                                                           b.set(f"{v[1]}시" if v else "상관없음"),
                                                           self._update_cost())).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
+            for col in range(3):
+                pf.grid_columnconfigure(col, weight=1, uniform="preset")
             self.time_rows[key] = (a, b)
         self.l_wrap = label(s, "", 11, MUTED, wraplength=500, justify="left", anchor="w")
         self.l_wrap.pack(anchor="w", padx=(90, 0))
@@ -686,8 +788,8 @@ class ProgressWindow(ctk.CTkToplevel):
         self.l_state.pack(side="right")
         self.live = T(self, "", 11, ACCENT, True, bg=BG)
         self.live.pack(anchor="w", padx=px(20))
-        box = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=LINE)
-        box.pack(fill="both", expand=True, padx=px(16), pady=px((8, 16)))
+        box = RoundCard(self)
+        box.pack(fill="both", expand=True, padx=16, pady=(8, 16))
         self.txt = tk.Text(box, bg=CARD, fg=MUTED, font=F(9), relief="flat", bd=0, wrap="word",
                            padx=px(12), pady=px(10), highlightthickness=0, cursor="arrow")
         self.txt.pack(fill="both", expand=True)
@@ -787,7 +889,8 @@ def px(v):
 
 def F(size, bold=False):
     """Font in 'points' of the design (10 ≈ CTk's 13px) as a negative pixel size, DPI-scaled."""
-    return (FAM, -max(1, round(size * 4 / 3 * UI["s"])), "bold" if bold else "normal")
+    fam, wt = fonts.family(bold, FAM)
+    return (fam, -max(1, round(size * 4 / 3 * UI["s"])), wt)
 
 
 def T(parent, text, size=10, color=TEXT, bold=False, bg=CARD, **kw):
@@ -864,8 +967,8 @@ _FONTS: dict = {}
 def cfont(size, bold=False):
     key = (size, bold, UI["s"])
     if key not in _FONTS:
-        _FONTS[key] = tkfont.Font(family=FAM, size=-max(1, round(size * 4 / 3 * UI["s"])),
-                                  weight="bold" if bold else "normal")
+        fam, wt = fonts.family(bold, FAM)
+        _FONTS[key] = tkfont.Font(family=fam, size=-max(1, round(size * 4 / 3 * UI["s"])), weight=wt)
     return _FONTS[key]
 
 
@@ -938,8 +1041,8 @@ class CardCanvas:
 
     def chip(self, x, y, s, fg, bg, size=9):
         f = cfont(size, True)
-        w, h = f.measure(s) + px(14), f.metrics("linespace") + px(4)
-        self.cv.create_rectangle(x, y, x + w, y + h, fill=bg, width=0)
+        w, h = f.measure(s) + px(16), f.metrics("linespace") + px(5)
+        self.rounded(x, y, x + w, y + h, px(5), fill=bg, outline="")
         self.cv.create_text(x + w / 2, y + h / 2, text=s, font=f, fill=fg)
         return w, h
 
@@ -954,14 +1057,19 @@ class CardCanvas:
 
     def button(self, x, y, s, cmd, primary=False, size=9, anchor="nw"):
         f = cfont(size, True)
-        w, h = f.measure(s) + px(26), f.metrics("linespace") + px(10)
+        w, h = f.measure(s) + px(28), f.metrics("linespace") + px(12)
         if anchor == "ne":
             x -= w
         t = self._tag()
         bg, hov = (ACCENT, ACCENT_HI) if primary else (CARD, CARD_HI)
-        r = self.cv.create_rectangle(x, y, x + w, y + h, fill=bg, outline="" if primary else LINE, width=1, tags=(t,))
+        down = anim.mix(bg, "#000000", 0.18) if primary else LINE
+        r = self.rounded(x, y, x + w, y + h, px(8), fill=bg, outline="" if primary else LINE, width=1, tags=(t,))
         self.cv.create_text(x + w / 2, y + h / 2, text=s, font=f, fill="#ffffff" if primary else TEXT, tags=(t,))
-        self.cv.tag_bind(t, "<Button-1>", lambda _e: cmd())
+
+        def click(_e):
+            canvas_tween(self.cv, r, "fill", down, hov, 220)     # quick press flash, then the action
+            self.cv.after(70, cmd)
+        self.cv.tag_bind(t, "<Button-1>", click)
         self.cv.tag_bind(t, "<Enter>", lambda _e: (self.cv.configure(cursor="hand2"), canvas_tween(self.cv, r, "fill", bg, hov)))
         self.cv.tag_bind(t, "<Leave>", lambda _e: (self.cv.configure(cursor=""), canvas_tween(self.cv, r, "fill", hov, bg)))
         return w, h
@@ -1166,7 +1274,7 @@ class CardCanvas:
         else:
             y = self.best_hint(x, y, maxw, d)
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=url: webbrowser.open(u), True)
-        n_more = sum(bool(v) for v in (d.get("signal"), d.get("deadline"), d.get("selling"), d.get("drop_prob"), d.get("weekday"), d.get("alt"), d.get("party"),
+        n_more = sum(bool(v) for v in (d.get("signal"), d.get("deadline"), d.get("selling"), d.get("relax"), d.get("fuel"), d.get("drop_prob"), d.get("weekday"), d.get("alt"), d.get("party"),
                                        d.get("suspect"),
                                        d.get("value_pick"), d.get("nearby"), hol))
         lx = x + bw + px(18)
@@ -1319,6 +1427,9 @@ class CardCanvas:
         running = self.app.sched.running_id == w["id"]
         pad, W = self.pad, self.W
         bg = self.rounded(1, 1, W - 1, 100, px(14), fill=CARD, outline=ACCENT if running else LINE, width=1)
+        if not running:                           # the card's edge lights up under the pointer
+            self.cv.bind("<Enter>", lambda _e: canvas_tween(self.cv, bg, "outline", LINE, "#3b404b", 160))
+            self.cv.bind("<Leave>", lambda _e: canvas_tween(self.cv, bg, "outline", "#3b404b", LINE, 220))
         x, y = pad, pad - px(4)
         tw, th = self.toggle(x, y + px(3), w["enabled"], lambda: page._toggle(w))
         _, nw, nh = self.text(x + tw + px(10), y, w["name"], 13, TEXT if w["enabled"] else FAINT, True)
@@ -1554,6 +1665,14 @@ class CardCanvas:
             if first_reason:
                 self.text(cx + px(4), y + px(2), first_reason, 9, FAINT)
             y += h_ + px(8)
+        if d.get("relax"):
+            rx_ = d["relax"]
+            y = self.info_line(x, y, maxw, "조건 완화", rx_["text"], "열기 ›" if rx_.get("url") else None,
+                               (lambda u=rx_.get("url"): webbrowser.open(u)), color=GOOD)
+        if d.get("fuel"):
+            y = self.info_line(x, y, maxw, "유류할증료", d["fuel"]["text"], color=WARN if d["fuel"]["up"] else None)
+        if ex.get("fees"):
+            y = self.info_line(x, y, maxw, "추가 비용", f"결제 단계 비용 {ex['fees']:,}원 포함 ({ex.get('fees_txt', '')})")
         dl = d.get("deadline")
         if dl:
             y = self.info_line(x, y, maxw, "마지노선", dl["text"], color=WARN if 0 <= dl["days_until"] <= 7 else None)
@@ -2127,8 +2246,8 @@ class SalesPage(ctk.CTkFrame):
         for org in origins:
             rows = eng.explore_snapshot(org)
             name = eng.EXPLORE_ORIGINS.get(org, org)
-            c = tk.Frame(self.list, bg=CARD, highlightthickness=1, highlightbackground=LINE)
-            c.pack(fill="x", padx=px(10), pady=px(4))
+            c = RoundCard(self.list)
+            c.pack(fill="x", padx=10, pady=4)
             T(c, f"{name} 출발", 11, TEXT, True, bg=CARD).pack(anchor="w", padx=px(14), pady=px((10, 4)))
             if not rows:
                 T(c, "아직 탐색 기록이 없어요 (하루 한 번, 출발지를 번갈아 확인해요)", 9, FAINT, bg=CARD).pack(anchor="w", padx=px(14), pady=px((0, 10)))
@@ -2171,10 +2290,7 @@ class AlertsPage(ctk.CTkFrame):
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.pack(fill="x", padx=28, pady=(26, 6))
         label(head, "알림 기록", 22, weight="bold").pack(side="left")
-        self.tab = ctk.CTkSegmentedButton(head, values=["알림", "작업 로그"], command=lambda _: self.refresh(),
-                                          font=font(12, "bold"), selected_color=ACCENT,
-                                          selected_hover_color=ACCENT_HI, unselected_color=CARD_HI)
-        self.tab.set("알림")
+        self.tab = Segment(head, ["알림", "작업 로그"], "알림", command=lambda _: self.refresh())
         self.tab.pack(side="right")
         self.list = ctk.CTkScrollableFrame(self, fg_color=BG)
         self.list.pack(fill="both", expand=True, padx=18, pady=10)
@@ -2191,8 +2307,8 @@ class AlertsPage(ctk.CTkFrame):
             if not rows:
                 label(self.list, "아직 알림이 없어요.", 13, MUTED).pack(pady=40)
             for a in rows:
-                c = tk.Frame(self.list, bg=CARD, highlightthickness=1, highlightbackground=LINE)
-                c.pack(fill="x", padx=px(10), pady=px(3))
+                c = RoundCard(self.list, radius=10)
+                c.pack(fill="x", padx=10, pady=3)
                 fg, bg = TIER_COLOR.get(a["tier"], (MUTED, CARD_HI))
                 Tag(c, TIER_NAME.get(a["tier"], a["tier"]), fg, bg).pack(side="left", padx=px((14, 12)), pady=px(12))
                 T(c, a["title"] or "", 10, TEXT, True).pack(side="left")
@@ -2312,6 +2428,26 @@ class SettingsPage(ctk.CTkFrame):
         self.t_bag.pack(fill="x", padx=16, pady=(0, 14))
         self.t_bag.insert("1.0", table_to_text(s.get("bag_fees") or []))
 
+        c = section("결제 단계 추가 비용", "검색 가격에는 없고 결제할 때 붙는 비용을 적어 두면 최저가 비교에 더해요. 한 줄에 하나씩: "
+                    "'판매처 = 금액 예약당' (그 판매처에서 살 때 1인당 한 번), '항공사 = 금액 편도당' (좌석 지정처럼 편마다), "
+                    "'이름 = 금액 모든 예약'. 비워 두면 아무것도 더하지 않아요. 예: 트립닷컴 = 10000 예약당")
+        from .baggage import fees_to_text
+        self.t_fees = ctk.CTkTextbox(c, height=90, fg_color=PANEL, border_color=LINE, border_width=1,
+                                     font=font(12), text_color=TEXT)
+        self.t_fees.pack(fill="x", padx=16, pady=(0, 14))
+        self.t_fees.insert("1.0", fees_to_text(s.get("extra_fees") or []))
+
+        fi = s.get("fuel_info") or {}
+        c = section("유류할증료 (한국 출발)", "매달 중순에 다음 달 금액이 공지돼요. 앱이 대한항공 공지를 하루 한 번 확인하고, 오르거나 내리면 "
+                    "'이달 안에 사세요 / 다음 달에 사세요'를 카드와 텔레그램에 알려요. 자동 확인이 안 되면 일본 노선 편도 금액을 "
+                    "'이번 달, 다음 달' 순서로 직접 적어 주세요 (예: 69500, 76000). 비우면 자동 확인으로 돌아가요.")
+        jp = fi.get("japan") or []
+        self.e_fuel = entry(c, f"{jp[0]}, {jp[1]}" if fi.get("manual") and len(jp) == 2 else "", 220, "자동 확인 중")
+        self.e_fuel.pack(anchor="w", padx=16, pady=(0, 6))
+        state = (f"다음 달({fi['month']}) 공지 반영됨: 편도 {jp[0]:,}원 → {jp[1]:,}원" if fi.get("month") and len(jp) == 2
+                 else "아직 다음 달 공지를 받지 못했어요")
+        label(c, state, 11, FAINT).pack(anchor="w", padx=16, pady=(0, 12))
+
         c = section("앱", f"버전 {VERSION} · 데이터 위치 {DB_PATH.parent}")
         self.v_toast = ctk.BooleanVar(value=s.get("toast", True))
         self.v_auto = ctk.BooleanVar(value=autostart_enabled())
@@ -2363,6 +2499,25 @@ class SettingsPage(ctk.CTkFrame):
         except ValueError as e:
             self._msg(str(e), BAD)
             return
+        from .baggage import text_to_fees
+        try:
+            s.set("extra_fees", text_to_fees(self.t_fees.get("1.0", "end")))
+        except ValueError as e:
+            self._msg(str(e), BAD)
+            return
+        ft = self.e_fuel.get().replace("원", "").strip()
+        if ft:
+            try:
+                a, b = (int(x.replace(",", "").strip()) for x in ft.replace("→", ",").split(",")[:2])
+            except ValueError:
+                self._msg("유류할증료는 '이번 달, 다음 달' 금액 두 개로 적어 주세요 (예: 69500, 76000)", BAD)
+                return
+            from . import fuel
+            nm = fuel.next_month(dt.date.today())
+            s.set("fuel_info", {"month": nm.strftime("%Y-%m"), "manual": True, "japan": [a, b], "short": [a, b]})
+        elif (s.get("fuel_info") or {}).get("manual"):
+            s.set("fuel_info", {})
+            s.set("last_fuel", 0)
         s.set("start_minimized", self.v_min.get())
         s.set("notify_manual", self.v_manual.get())
         s.set("feeds_enabled", self.v_feeds.get())
@@ -2591,8 +2746,8 @@ class StatusPage(ctk.CTkFrame):
 
     def _section(self, title):
         T(self.body, title, 11, MUTED, True, bg=BG).pack(anchor="w", padx=px(12), pady=px((16, 6)))
-        c = tk.Frame(self.body, bg=CARD, highlightthickness=1, highlightbackground=LINE)
-        c.pack(fill="x", padx=px(10))
+        c = RoundCard(self.body)
+        c.pack(fill="x", padx=10)
         return c
 
     def refresh(self, force=False):
@@ -2854,19 +3009,22 @@ class App(ctk.CTk):
         self.main = ctk.CTkFrame(self.body, fg_color=BG, corner_radius=0)
         self.main.pack(side="left", fill="both", expand=True)
 
-        self.pages = {"감시 목록": WatchesPage(self), "특가 공지": SalesPage(self),
-                      "알림 기록": AlertsPage(self), "상태": StatusPage(self), "설정": SettingsPage(self)}
+        # pages are built the first time they are opened: the window appears sooner
+        self.pages = _LazyPages(self, {"감시 목록": WatchesPage, "특가 공지": SalesPage, "알림 기록": AlertsPage,
+                                       "상태": StatusPage, "설정": SettingsPage})
+        self.main.bind("<Configure>", lambda _e: self._place_page(), add="+")
         self.nav = {}
-        for name in self.pages:
+        self.side = side
+        for name in self.pages.names:
             r = tk.Frame(side, bg=BG)
             r.pack(fill="x", padx=px(12), pady=px(1))
-            bar = tk.Frame(r, bg=BG, width=px(3))
-            bar.pack(side="left", fill="y")
-            b = ctk.CTkButton(r, text=name, anchor="w", height=38, corner_radius=8, font=font(13, "bold"),
+            tk.Frame(r, bg=BG, width=px(3)).pack(side="left", fill="y")
+            b = ctk.CTkButton(r, text=name, anchor="w", height=38, corner_radius=9, font=font(13, "bold"),
                               fg_color="transparent", hover_color=CARD_HI, text_color=FAINT,
                               command=lambda n=name: self.show(n))
             b.pack(side="left", fill="x", expand=True, padx=(6, 0))
-            self.nav[name] = (b, bar)
+            self.nav[name] = (b, r)
+        self.nav_bar = tk.Frame(side, bg=ACCENT, width=px(3))       # one marker that slides between items
 
         bottom = ctk.CTkFrame(side, fg_color="transparent")
         bottom.pack(side="bottom", fill="x", padx=16, pady=16)
@@ -3202,19 +3360,19 @@ class App(ctk.CTk):
         set_family()
         self._load_fx()
         _CTK_FONTS[:] = [r for r in _CTK_FONTS if r() is not None]
-        for r in _CTK_FONTS:
+        for r in ([] if fonts.STATE["ok"] else _CTK_FONTS):     # the bundled font covers both languages
             try:
                 r().configure(family=FAM)
             except Exception:  # noqa: BLE001
                 pass
-        i18n.retranslate(self, FAM, UI_FAMILIES - {FAM} | {old})
+        i18n.retranslate(self, FAM, set() if fonts.STATE["ok"] else UI_FAMILIES - {FAM} | {old})
         self._paint_pill()
         p = self.pages.get(self.current)
         if p is not None and hasattr(p, "refresh"):
             p.refresh()
 
     # ---------------------------------------------------------------- intro
-    def _intro(self, total_ms=1500):
+    def _intro(self, total_ms=1050):
         """Logo fades in, a flight path draws itself with a small plane, then everything fades away.
         Positions follow the live canvas size, so it stays centered while the window is still being laid out."""
         cv = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0)
@@ -3253,7 +3411,7 @@ class App(ctk.CTk):
             cv.itemconfigure(hunt, fill=anim.mix(BG, ACCENT, k))
             cv.itemconfigure(sub, fill=anim.mix(BG, FAINT, k))
             cv.itemconfigure(track, fill=anim.mix(BG, LINE, k))
-            g = anim.ease_out(min(max(t - 180, 0) / 750, 1))      # flight path draws in
+            g = anim.ease_out(min(max(t - 140, 0) / 520, 1))      # flight path draws in
             hx = cx - half + 2 * half * g
             hy = ly - px(10) * 4 * g * (1 - g)                      # gentle arc
             cv.coords(path, cx - half, ly, hx, ly)
@@ -3267,19 +3425,69 @@ class App(ctk.CTk):
         self.after(30, frame)
 
     # ---------------------------------------------------------------- nav / status
+    MAX_CONTENT = 1380          # wider windows keep the content centred instead of stretching it
+
+    def _place_page(self, dy=0):
+        p = self.pages.built.get(self.current)
+        if p is None:
+            return
+        w = self.main.winfo_width()
+        cw = min(w, px(self.MAX_CONTENT)) if w > 1 else 0
+        if cw:        # raw Tk place: real pixels (CTk's own place() rescales and refuses a width)
+            tk.Place.place_configure(p, x=(w - cw) // 2, y=dy, width=cw, relwidth="", relheight=1)
+        else:
+            tk.Place.place_configure(p, x=0, y=dy, relwidth=1, relheight=1)
+
+    def _move_nav_bar(self, name, animate=True):
+        row = self.nav[name][1]
+        self.update_idletasks()
+        y1, h = row.winfo_y() + px(7), max(row.winfo_height() - px(14), px(12))
+        x = row.winfo_x()
+        try:
+            y0 = int(self.nav_bar.place_info().get("y", y1))
+        except (ValueError, tk.TclError):
+            y0 = y1
+        if not animate or not self.nav_bar.winfo_ismapped() or y0 == y1:
+            self.nav_bar.place(x=x, y=y1, height=h)
+            return
+        steps = max(1, 200 // anim.FRAME_MS)
+
+        def step(i=1):
+            k = anim.ease_out(i / steps)
+            stretch = round(abs(y1 - y0) * 0.35 * (1 - abs(2 * k - 1)))      # stretches while it travels
+            self.nav_bar.place(x=x, y=round(y0 + (y1 - y0) * k) - (stretch if y1 < y0 else 0), height=h + stretch)
+            if i < steps:
+                self._nav_job = self.after(anim.FRAME_MS, step, i + 1)
+        if getattr(self, "_nav_job", None):
+            self.after_cancel(self._nav_job)
+        step()
+
     def show(self, name):
-        if self.current:
-            self.pages[self.current].pack_forget()
+        prev = self.current
+        if prev and prev in self.pages.built:
+            self.pages.built[prev].place_forget()
         self.current = name
-        for n, (b, bar) in self.nav.items():
+        for n, (b, _row) in self.nav.items():
             on = n == name
             b.configure(fg_color=CARD_HI if on else "transparent", text_color=TEXT if on else FAINT)
-            anim.tween_color(bar, "bg", ACCENT if on else BG, 180)
+        self.after(1, lambda: self._move_nav_bar(name, animate=bool(prev)))
         p = self.pages[name]
-        p.pack(fill="both", expand=True)
-        self._raise_grips()
         if hasattr(p, "refresh"):
             p.refresh()
+        if not prev or prev == name:
+            self._place_page()
+        else:                                     # new page settles in from slightly below
+            steps = max(1, 150 // anim.FRAME_MS)
+            off = px(14)
+
+            def step(i=0):
+                if self.current != name:
+                    return
+                self._place_page(round(off * (1 - anim.ease_out(i / steps))))
+                if i < steps:
+                    self.after(anim.FRAME_MS, step, i + 1)
+            step()
+        self._raise_grips()
 
     def refresh_all(self):
         p = self.pages[self.current]
@@ -3335,6 +3543,8 @@ class App(ctk.CTk):
                     self.toast_status(data["title"], ACCENT)
                 if kind == "fx":
                     self._load_fx(fetch=False)
+                    self.refresh_all()
+                if kind == "fuel":
                     self.refresh_all()
                 if kind == "archived":
                     self.toast_status("지난 감시로 옮김: " + ", ".join(data.get("names", [])))

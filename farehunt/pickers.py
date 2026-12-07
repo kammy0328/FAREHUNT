@@ -27,8 +27,9 @@ WEEK = "월화수목금토일"
 
 
 def font(size=13, weight="normal"):
-    fam = "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR"
-    return ctk.CTkFont(family=fam, size=size, weight=weight)
+    from . import fonts
+    fam, wt = fonts.family(weight == "bold", "Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR")
+    return ctk.CTkFont(family=fam, size=size, weight=wt)
 
 
 def date_label(d: dt.date) -> str:

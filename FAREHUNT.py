@@ -21,6 +21,20 @@ def selftest() -> int:
     assert len(s.watches()) == 2
     DB(os.path.join(os.environ["APPDATA"], "t.db"))
     assert evaluate(100, [], None, 15, 30, target=200).tier == "mega"
+    try:                               # report which typeface Tk really uses (bundled Pretendard JP expected)
+        import tkinter as tk
+        import tkinter.font as tkfont
+        from farehunt import fonts
+        root = tk.Tk()
+        root.withdraw()
+        got = [tkfont.Font(root=root, family=f).actual("family") for f in (fonts.REG, fonts.SEMI)]
+        line = f"FONT loaded: {fonts.STATE['ok']} -> {got}"
+        print(line)
+        with open(os.path.join(tempfile.gettempdir(), "farehunt_selftest.txt"), "w", encoding="utf-8") as f:
+            f.write(line)
+        root.destroy()
+    except tk.TclError as e:
+        print("FONT check skipped:", e)
     print("SELFTEST OK")
     return 0
 

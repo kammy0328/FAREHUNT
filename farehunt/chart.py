@@ -27,6 +27,13 @@ _JA_FONTS = [r"C:\Windows\Fonts\YuGothM.ttc", r"C:\Windows\Fonts\meiryo.ttc",
 
 
 def _font(size, ja=False):
+    try:
+        from . import fonts
+        own = fonts.file(False)
+        if own:
+            return ImageFont.truetype(own, size)
+    except Exception:  # noqa: BLE001
+        pass
     for p in (_JA_FONTS if ja else []) + _FONT_CANDIDATES:
         if os.path.exists(p):
             try:
