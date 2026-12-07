@@ -9,7 +9,7 @@ import time
 import traceback
 from typing import Callable
 
-from . import airlines, alt_airports, places, baggage, chart, detector, feeds, links, notify, value
+from . import airlines, alt_airports, places, baggage, chart, detector, feeds, links, notify, sale_seasons, value
 from .config import calendar_donor, SKY_FIXED_EVERY_H, NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
@@ -983,6 +983,66 @@ class Engine:
         if last is not None:
             self.s.set("tg_offset", last + 1)
 
+    # ------------------------------------------------------------------ learned timing
+    def drop_info(self) -> dict:
+        ts, info = getattr(self, "_drop_cache", (0, None))
+        if info is None or time.time() - ts > 6 * 3600:
+            try:
+                info = detector.drop_hours(self.db.drop_rows(90))
+            except Exception:  # noqa: BLE001
+                info = {"weights": [0] * 168, "events": 0, "hot": set()}
+            self._drop_cache = (time.time(), info)
+        return info
+
+    def hot_hour_now(self) -> bool:
+        """Is now (or the coming hour) one of the hours when prices have usually fallen?"""
+        hot = self.drop_info()["hot"]
+        if not hot:
+            return False
+        lt = time.localtime()
+        i = lt.tm_wday * 24 + lt.tm_hour
+        return i in hot or (i + 1) % 168 in hot
+
+    def route_airlines(self, w) -> set[str]:
+        """Airlines actually seen on this watch's route lately (from stored best offers and alternatives)."""
+        names = set()
+        for r in self.db.latest(w["id"], 40):
+            d = r.get("detail") or {}
+            if isinstance(d, str):
+                try:
+                    d = json.loads(d)
+                except ValueError:
+                    d = {}
+            for l in (d.get("extra") or {}).get("legs") or []:
+                a = airlines.find(l.get("airline", ""))
+                if a:
+                    names.add(a[0])
+            for alt in d.get("alts") or []:
+                for l in alt.get("legs") or []:
+                    a = airlines.find(l.get("airline", ""))
+                    if a:
+                        names.add(a[0])
+        return names
+
+    def season_for(self, w) -> list[dict]:
+        """Sale seasons running now (or starting within a week) for airlines that fly this route."""
+        cache = self.__dict__.setdefault("_season_cache", {})
+        ts, val = cache.get(w["id"], (0, None))
+        if val is not None and time.time() - ts < 3600:
+            return val
+        val = self._season_for(w)
+        cache[w["id"]] = (time.time(), val)
+        return val
+
+    def _season_for(self, w) -> list[dict]:
+        learned = self.db.sale_events()
+        out = []
+        for al in self.route_airlines(w):
+            st = sale_seasons.status(al, learned.get(al, []))
+            if st and (st["active"] or st["soon"]):
+                out.append(dict(st, airline=al))
+        return out
+
     def deal_pct(self, w) -> float:
         """The watch's deal threshold, nudged once a day toward its target number of alerts a month:
         too many alerts -> stricter, too few (after two weeks) -> looser. Record (역대급) rules are untouched."""
@@ -1033,6 +1093,8 @@ class Engine:
                 factor *= 1.3
         if self.hot_until.get(w["id"], 0) > time.time():
             factor *= 0.5                      # just dropped / related sale notice: look again sooner
+        elif self.season_for(w):
+            factor *= 0.7                      # an airline on this route usually runs its big sale about now
         elif w["mode"] == "flex" and w.get("sources", {}).get("skyscanner") and self.apify_spare():
             factor *= 0.5                      # Apify money to spare this month: refresh the calendar twice as often
         if factor < 1 and w.get("sources", {}).get("google") and not self.google_spare():
@@ -1129,6 +1191,10 @@ class Engine:
             if not new:
                 continue
             found += len(new)
+            for l in new:
+                al = sale_seasons.airline_in(f"{page['name']} {l}")
+                if al:
+                    self.db.add_sale_event(al, "sales", l)
             body = "\n".join(f"• {html.escape(l)}" for l in new[:6])
             text = f"📣 새 특가 공지\n<b>{html.escape(page['name'])}</b>\n{body}"
             hits = self.watches_for_sale(new)
@@ -1173,6 +1239,9 @@ class Engine:
             for iid, it in ids.items():
                 if iid in known:
                     continue
+                al = sale_seasons.airline_in(it["title"])
+                if al:
+                    self.db.add_sale_event(al, "feeds", it["title"])
                 hits = feeds.match(it["title"], ws)
                 reg = None if hits else (feeds.match_origin(it["title"], self.s.get("explore_regions") or ("KR", "JP"))
                                          if self.s.get("explore_enabled", True) else None)
@@ -1312,8 +1381,10 @@ class Engine:
                 best = self._best(o)
                 if not best:
                     continue
+                pkey = f"{dep}|{ret}" + ("|bag" if w.get("include_bag") else "")
+                self.db.add_obs(w["id"], pkey, "patrol", best.price, dep, ret, best.url)
                 if w["mode"] == "fixed":
-                    key = f"{dep}|{ret}" + ("|bag" if w.get("include_bag") else "")
+                    key = pkey
                     hist = self.db.history(w["id"], key, "best")
                 else:
                     last = self.db.latest_best(w["id"], "best")

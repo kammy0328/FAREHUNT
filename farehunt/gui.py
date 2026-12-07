@@ -1205,6 +1205,11 @@ class CardCanvas:
         cond = [f"{city_name(w['origin'])} → {city_name(w['destination'])}",
                 "상시 감시" if w["mode"] == "flex" else "날짜 지정", self._interval_txt(),
                 "수하물 포함" if w.get("include_bag") else "수하물 제외"]
+        try:
+            for se in self.app.engine.season_for(w)[:1]:
+                cond.append(f"{se['airline']} {se['label']} {'진행 중' if se['active'] else '곧 시작'} · 더 자주 확인")
+        except Exception:  # noqa: BLE001
+            pass
         adj = float(((self.app.s.get("tune") or {}).get(w["id"]) or {}).get("adj", 0))
         if adj and int(w.get("alerts_target", 4) or 0):
             cond.append(f"특가 기준 {float(w['deal_pct']) + adj:g}% (자동)")
@@ -2375,6 +2380,35 @@ class StatusPage(ctk.CTkFrame):
         T(box, (f"채점 대기 {sc['pending']}건 · " if sc["pending"] else "") +
           "판정 뒤 7일이 지나야 채점돼요" + ("" if any_ else ". 기록이 쌓이면 판정을 얼마나 믿어도 되는지 보여줘요"),
           9, MUTED, bg=CARD).pack(anchor="w", padx=px(16), pady=px((10, 12)))
+
+        box = self._section("확인 타이밍 학습")
+        from . import detector, sale_seasons
+        info = app.engine.drop_info()
+        txt = detector.hot_hours_text(info)
+        T(box, (f"가격이 주로 내려간 시간: {txt}  (하락 {info['events']}번 기준) · 이 시간대엔 네이버 순찰을 15분마다 해요"
+                if txt else f"하락이 8번 쌓이면 가격이 주로 내려가는 시간을 알려줘요 (지금 {info['events']}번) · "
+                            "그 시간대엔 네이버 순찰을 15분마다 해요"),
+          10, TEXT if txt else MUTED, bg=CARD, wraplength=px(720)).pack(anchor="w", padx=px(16), pady=px((12, 8)))
+        learned = app.db.sale_events()
+        mine = set()
+        for w in app.s.watches():
+            mine |= app.engine.route_airlines(w)
+        for al in sale_seasons.known_airlines(learned):
+            st = sale_seasons.status(al, learned.get(al, []))
+            if not st:
+                continue
+            r = tk.Frame(box, bg=CARD)
+            r.pack(fill="x", padx=px(16), pady=px(3))
+            T(r, f"{al} {st['label']}", 10, TEXT, True, bg=CARD, width=22).pack(side="left")
+            when = "진행 중" if st["active"] else ("곧 시작" if st["soon"] else "다음 예상")
+            col = GOOD if st["active"] else (WARN if st["soon"] else MUTED)
+            T(r, f"{when} {date_txt(st['start'])} ~ {date_txt(st['end'])}", 9, col, True, bg=CARD).pack(side="left")
+            n = len(learned.get(al, []))
+            T(r, ("   · 감시 노선 항공사" if al in mine else "") + (f"   · 직접 본 세일 {n}번" if n else ""), 9, FAINT,
+              bg=CARD).pack(side="left")
+        T(box, "세일 시기 1주 전부터 끝날 때까지 그 항공사가 다니는 노선을 더 자주 확인해요. 시기는 지난 세일 기록과 "
+               "앱이 특가 공지·커뮤니티에서 본 세일로 매년 갱신돼요.", 9, FAINT, bg=CARD,
+          wraplength=px(720)).pack(anchor="w", padx=px(16), pady=px((8, 12)))
 
         box = self._section("감시 일정")
         for w in app.s.watches():

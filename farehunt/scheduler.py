@@ -113,8 +113,13 @@ class Scheduler(threading.Thread):
                     if self.s.get("explore_enabled", True) and self.due(self.db.last_run(EXPLORE_ID),
                                                                        float(self.s.get("explore_hours", 24))):
                         self._run(EXPLORE_ID)
-                    if self.s.get("patrol_enabled", True) and self.due(self.db.last_run(PATROL_ID),
-                                                                      float(self.s.get("patrol_minutes", 45)) / 60):
+                    pm = float(self.s.get("patrol_minutes", 45))
+                    try:
+                        if self.engine.hot_hour_now():
+                            pm = min(pm, 15)            # prices usually fall around now: patrol more often (free)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if self.s.get("patrol_enabled", True) and self.due(self.db.last_run(PATROL_ID), pm / 60):
                         self._run(PATROL_ID)
                     if self.s.get("sale_pages") and self.due(self.db.last_run(SALES_ID),
                                                              float(self.s.get("sale_interval_hours", 3))):

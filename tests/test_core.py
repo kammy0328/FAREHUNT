@@ -857,3 +857,25 @@ def test_compact_keeps_daily_lows(env):
     left = sorted(r["price"] for r in db._all("SELECT price FROM observations WHERE watch_id='w'"))
     assert left == [270000, 280000, 290000]
     assert db.all_time_min("w", "k", "best") == 270000
+
+
+def test_drop_hours_and_sale_seasons(env):
+    from farehunt import sale_seasons
+    base = time.mktime(dt.datetime(2026, 11, 3, 9, 0).timetuple())        # a Tuesday, 09:00 local
+    rows = []
+    for wk in range(10):                                                 # every Tuesday 09-10 the price falls
+        t0 = base + wk * 7 * DAY
+        rows += [{"watch_id": "w", "key": f"k{wk}", "source": "patrol", "price": 300000, "ts": t0 - 1800},
+                 {"watch_id": "w", "key": f"k{wk}", "source": "patrol", "price": 270000, "ts": t0 + 1800}]
+    info = detector.drop_hours(rows)
+    assert info["events"] == 10 and (1 * 24 + 8) in info["hot"]
+    assert detector.hot_hours_text(info).startswith("화 08~10시")
+    assert sale_seasons.airline_in("[진에어] 2027 상반기 진마켓 오픈") == "진에어"
+    assert sale_seasons.airline_in("진에어 기내식 후기") is None
+    st = sale_seasons.status("진에어", [], dt.date(2027, 1, 20))
+    assert st["soon"] and st["start"] == "2027-01-23"
+    assert sale_seasons.status("제주항공", [], dt.date(2027, 7, 10))["active"]
+    s, db, fake, eng, sent, opened = env
+    db.add_sale_event("제주항공", "feeds", "x")
+    db.add_sale_event("제주항공", "feeds", "y")                          # same day: stored once
+    assert len(db.sale_events()["제주항공"]) == 1

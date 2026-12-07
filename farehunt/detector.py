@@ -439,3 +439,50 @@ def scorecard(rows: list[dict], horizon_days: int = 7, drop: float = 0.03, now: 
             res[kind][1] += 1
             res[kind][0] += (not fell) if kind == "buy" else fell
     return res
+
+
+# ---------------------------------------------------------------- when do prices fall?
+def drop_hours(rows: list[dict], fall: float = 0.03, max_gap_h: float = 24) -> dict:
+    """Learn the hours of the week (local time) when this app saw prices fall.
+    rows: observations sorted by (watch, key, source, ts). A fall between two checks counts toward
+    every hour in between, so 45-minute patrols pin it down sharply and 12-hour checks only roughly."""
+    w = [0.0] * 168
+    events = 0
+    prev = None
+    for r in rows:
+        k = (r["watch_id"], r["key"], r["source"])
+        if prev and prev[0] == k and r["ts"] - prev[1] <= max_gap_h * 3600 and r["price"] <= prev[2] * (1 - fall):
+            events += 1
+            start, end = prev[1], r["ts"]
+            buckets = []
+            t = start - (start % 3600)                 # every clock hour the fall may have happened in
+            while t < end:
+                lt = time.localtime(t)
+                buckets.append(lt.tm_wday * 24 + lt.tm_hour)
+                t += 3600
+            for b in buckets:
+                w[b] += 1 / len(buckets)
+        prev = (k, r["ts"], r["price"])
+    hot = set()
+    if events >= 8:
+        mean = sum(w) / 168
+        ranked = sorted(range(168), key=lambda i: w[i], reverse=True)
+        hot = {i for i in ranked[:25] if w[i] >= mean * 2}
+    return {"weights": w, "events": events, "hot": hot}
+
+
+def hot_hours_text(info: dict) -> str | None:
+    """'화 09~12시, 목 14~16시' from the hot hour set (consecutive hours merged)."""
+    hot = sorted(info.get("hot") or [])
+    if not hot:
+        return None
+    spans, start, last = [], hot[0], hot[0]
+    for h in hot[1:] + [None]:
+        if h is not None and h == last + 1 and h // 24 == start // 24:
+            last = h
+            continue
+        spans.append((start, last))
+        if h is not None:
+            start = last = h
+    spans.sort(key=lambda sp: -sum(info["weights"][i] for i in range(sp[0], sp[1] + 1)))
+    return ", ".join(f"{WEEKDAYS[a // 24]} {a % 24:02d}~{b % 24 + 1:02d}시" for a, b in spans[:4])

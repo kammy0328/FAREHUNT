@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS source_events (
     source TEXT, ts REAL NOT NULL, ok INTEGER, message TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_source_events ON source_events(source, ts);
+CREATE TABLE IF NOT EXISTS sale_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, airline TEXT, ts REAL, source TEXT, text TEXT
+);
 CREATE TABLE IF NOT EXISTS alert_meta (
     alert_id INTEGER PRIMARY KEY, watch_id TEXT, airline TEXT, hour INTEGER, tier TEXT,
     vote INTEGER, vote_ts REAL
@@ -211,6 +214,24 @@ class DB:
             except (ValueError, TypeError):
                 r["detail"] = {}
         return rows
+
+    def add_sale_event(self, airline, source, text):
+        # one per airline per day is enough
+        day0 = time.time() // DAY * DAY
+        if self._all("SELECT 1 FROM sale_events WHERE airline=? AND ts>=?", (airline, day0)):
+            return
+        self._exec("INSERT INTO sale_events(airline, ts, source, text) VALUES (?,?,?,?)",
+                   (airline, time.time(), source, (text or "")[:200]))
+
+    def sale_events(self, days=800) -> dict:
+        out: dict = {}
+        for r in self._all("SELECT airline, ts FROM sale_events WHERE ts>=? ORDER BY ts", (time.time() - days * DAY,)):
+            out.setdefault(r["airline"], []).append(r["ts"])
+        return out
+
+    def drop_rows(self, days=90):
+        return self._all("SELECT watch_id, key, source, price, ts FROM observations WHERE source IN ('best','patrol') "
+                         "AND ts>=? ORDER BY watch_id, key, source, ts", (time.time() - days * DAY,))
 
     def compact(self, days=90) -> int:
         """Keep the history small: observations older than `days` are reduced to the cheapest one per
