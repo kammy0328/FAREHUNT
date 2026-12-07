@@ -114,6 +114,9 @@ def autostart_enabled() -> bool:
 WEEKDAYS = "월화수목금토일"
 
 
+SOURCE_LABEL = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
+
+
 def city_name(code):
     p = places.BY_CODE.get((code or "").upper())
     return p.name.split()[0] if p else code
@@ -218,7 +221,7 @@ class WatchEditor(ctk.CTkToplevel):
         w = self.w
         self.auto_name = w["name"] in ("새 감시", "") or w["name"] == self._auto_name(w["origin"], w["destination"], w["mode"])
 
-        body = ctk.CTkScrollableFrame(self, fg_color=BG)
+        body = SmoothScrollFrame(self, fg_color=BG)
         body.pack(fill="both", expand=True, padx=14, pady=(14, 0))
         self.body = body
 
@@ -654,6 +657,72 @@ class ConfirmDialog(ctk.CTkToplevel):
         self.bind("<Return>", lambda _e: ok())
         popup.open_popup(self, app)
         self.after(60, self.grab_set)
+
+
+class ProgressWindow(ctk.CTkToplevel):
+    """Live log of what the running check is doing (opened from '진행 상황' / the busy line)."""
+    current = None
+
+    @classmethod
+    def show(cls, app):
+        if cls.current is not None and cls.current.winfo_exists():
+            cls.current.lift()
+            return
+        cls.current = cls(app)
+
+    def __init__(self, app):
+        super().__init__(app, fg_color=BG)
+        self.attributes("-alpha", 0.0)
+        self.app = app
+        self.title("진행 상황")
+        self.transient(app)
+        self.geometry("620x460")
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=px(20), pady=px((16, 6)))
+        T(head, "진행 상황", 14, TEXT, True, bg=BG).pack(side="left")
+        self.l_state = T(head, "", 10, MUTED, bg=BG)
+        self.l_state.pack(side="right")
+        self.live = T(self, "", 11, ACCENT, True, bg=BG)
+        self.live.pack(anchor="w", padx=px(20))
+        box = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        box.pack(fill="both", expand=True, padx=px(16), pady=px((8, 16)))
+        self.txt = tk.Text(box, bg=CARD, fg=MUTED, font=F(9), relief="flat", bd=0, wrap="word",
+                           padx=px(12), pady=px(10), highlightthickness=0, cursor="arrow")
+        self.txt.pack(fill="both", expand=True)
+        self.txt.tag_configure("now", foreground=TEXT, font=F(9, True))
+        self.txt.tag_configure("time", foreground=FAINT)
+        self.txt.tag_configure("head", foreground=ACCENT, font=F(9, True))
+        self._n = 0
+        self._spin = 0
+        popup.open_popup(self, app)
+        self._tick()
+
+    def _tick(self):
+        if not self.winfo_exists():
+            return
+        log = self.app.progress_log
+        if len(log) != self._n:
+            self.txt.configure(state="normal")
+            self.txt.delete("1.0", "end")
+            for i, e in enumerate(log):
+                tag = "head" if e["text"].endswith("확인 시작") or e["text"] == "확인 끝" else (
+                    "now" if i == len(log) - 1 else None)
+                self.txt.insert("end", time.strftime("%H:%M:%S  ", time.localtime(e["ts"])), "time")
+                self.txt.insert("end", e["text"] + "\n", tag)
+            self.txt.configure(state="disabled")
+            self.txt.see("end")
+            self._n = len(log)
+        sched = self.app.sched
+        self._spin = (self._spin + 1) % 8
+        if sched.busy:
+            left = len(sched.pending)
+            self.l_state.configure(text="⠋⠙⠹⠸⠼⠴⠦⠧"[self._spin] + f"  진행 중 · 대기 {left}개")
+        else:
+            self.l_state.configure(text="끝났어요")
+        lv = self.app.pages["감시 목록"].live.get(sched.running_id) if sched.running_id else None
+        self.live.configure(text=(f"지금까지 최저 {lv['price']:,.0f}원 ({SOURCE_LABEL.get(lv['source'], lv['source'])})"
+                                  if lv else ""))
+        self.after(120, self._tick)
 
 
 class ChartWindow(ctk.CTkToplevel):
@@ -1250,6 +1319,9 @@ class CardCanvas:
             cond.append(f"특가 기준 {float(w['deal_pct']) + adj:g}% (자동)")
         _, _, h = self.text(x, y, "  ·  ".join(cond), 9, FAINT, width=W - 2 * pad)
         y += h + px(14)
+        lv = page.live.get(w["id"])
+        if lv and self.app.sched.running_id == w["id"]:
+            y = self.live_strip(x, y, W - 2 * pad, lv) + px(4)
         self.hline(x, W - pad, y)
         y += px(16)
 
@@ -1364,6 +1436,21 @@ class CardCanvas:
         tx = x + lw + px(10)
         _, _, th = self.text(tx, y, text, 9, MUTED, width=max(px(120), x + maxw - tx - (lkw + px(14) if link else 0)))
         return y + max(lh, th) + px(6)
+
+    def live_strip(self, x, y, width, lv):
+        """While checking: the cheapest found so far. Replaced (with a flash) whenever a cheaper one appears."""
+        f = cfont(10, True)
+        h = f.metrics("linespace") + px(14)
+        rect = self.rounded(x, y, x + width, y + h, px(8), fill="#2a1a12", outline="")
+        txt = (f"지금까지 최저  {lv['price']:,.0f}원  ·  {SOURCE_LABEL.get(lv['source'], lv['source'])}"
+               + (f" {lv['agent']}" if lv.get("agent") and lv["agent"] not in SOURCE_LABEL.values() else "")
+               + (f"  ·  {date_txt(lv['dep'], lv.get('ret') or '')}" if lv.get("dep") else "")
+               + (f"  ·  {lv['flight']}" if lv.get("flight") else "") + "  ·  계속 찾는 중")
+        self.cv.create_text(x + px(14), y + h / 2, text=txt, font=f, fill=ACCENT, anchor="w")
+        if lv.get("_flash"):
+            lv["_flash"] = False
+            canvas_tween(self.cv, rect, "fill", ACCENT_HI, "#2a1a12", 700)
+        return y + h
 
     def insights(self, x, y, maxw, d, url_fallback):
         """Buy/wait signal, seller warnings, a better-value pick and cheaper nearby dates."""
@@ -1504,6 +1591,8 @@ class WatchesPage(ctk.CTkFrame):
         self.expanded: set[str] = set()
         self.shown: dict[str, float] = {}
         self.just_done: set[str] = set()
+        self.live: dict[str, dict] = {}        # watch id -> cheapest found so far in the running check
+        self._frac = 0.0                       # drawn progress (eases toward the real one)
         self.narrow = None
         self.wrap = 900
         self._imgs = []
@@ -1511,14 +1600,16 @@ class WatchesPage(ctk.CTkFrame):
         head.pack(fill="x", padx=32, pady=(28, 2))
         label(head, "감시 목록", 20, weight="bold").pack(side="left")
         Btn(head, "+ 감시 추가", self.add, "primary", width=110).pack(side="right")
-        self.b_all = Btn(head, "전체 확인", self.check_all, width=96)
+        self.b_all = Btn(head, "전체 확인", lambda: ProgressWindow.show(self.app) if self.app.sched.busy else self.check_all(),
+                         width=96)
         self.b_all.pack(side="right", padx=8)
         sub = tk.Frame(self, bg=BG)
         sub.pack(fill="x", padx=px(32))
         self.l_usage = label(sub, "", 11, FAINT)
         self.l_usage.pack(side="left")
-        self.l_busy = T(sub, "", 9, ACCENT, True, bg=BG)
+        self.l_busy = T(sub, "", 9, ACCENT, True, bg=BG, cursor="hand2")
         self.l_busy.pack(side="right")
+        self.l_busy.bind("<Button-1>", lambda _e: ProgressWindow.show(self.app))
         # thin indeterminate progress line, visible only while checks run
         self.bar = tk.Canvas(self, height=px(2), bg=BG, highlightthickness=0, bd=0)
         self.bar.pack(fill="x", padx=px(32), pady=px((8, 0)))
@@ -1585,26 +1676,63 @@ class WatchesPage(ctk.CTkFrame):
         if not sched.busy:
             self._busy_job = None
             self.bar.delete("all")
+            self._bar_items = None
             self.batch.clear()
+            self._frac = 0.0
             self.b_all.configure(text="전체 확인", state="normal")
             anim.tween_color(self.l_busy, "fg", BG, 300)
             self.after(320, lambda: self.l_busy.configure(text="", fg=ACCENT))
             return
         self._t += 1
         w = max(self.bar.winfo_width(), 10)
-        seg = w * 0.22
-        x = ((self._t * 0.012) % 1.3 - 0.15) * w          # a soft segment sweeping left to right
-        self.bar.delete("all")
-        self.bar.create_rectangle(0, 0, w, px(2), fill=LINE, width=0)
-        self.bar.create_rectangle(max(0, x), 0, min(w, x + seg), px(2), fill=ACCENT, width=0)
+        hgt = px(3)
+        if self.bar.winfo_height() != hgt:
+            self.bar.configure(height=hgt)
+        if not getattr(self, "_bar_items", None):
+            self.bar.delete("all")
+            track = self.bar.create_rectangle(0, 0, w, hgt, fill=LINE, width=0)
+            fill = self.bar.create_rectangle(0, 0, 0, hgt, fill=ACCENT_HI, width=0)
+            glow = [self.bar.create_rectangle(0, 0, 0, hgt, fill=anim.mix(LINE, "#ffffff", 0.05 + 0.1 * i), width=0)
+                    for i in range(5)]
+            self._bar_items = (track, fill, glow)
+        track, fill, glow = self._bar_items
+        # real progress: finished watches + the running watch's own step fraction
         total = len(self.batch) or (len(sched.pending) + (1 if sched.running_id else 0))
         left = len([p for p in sched.pending if not self.batch or p in self.batch]) + (1 if sched.running_id else 0)
         done = max(total - left, 0)
-        dots = "." * (1 + (self._t // 12) % 3)
+        cur = (self.app.progress_frac.get(sched.running_id) or 0.0) if sched.running_id else 0.0
+        target = min((done + cur) / max(total, 1), 1.0)
+        self._frac += (target - self._frac) * 0.08                      # ease toward it
+        self.bar.coords(track, 0, 0, w, hgt)
+        self.bar.coords(fill, 0, 0, w * self._frac, hgt)
+        # soft highlight gliding over the track (ease in-out, 1.6 s per pass)
+        ph = (self._t * anim.FRAME_MS / 1600.0) % 1.0
+        k = 0.5 - 0.5 * __import__("math").cos(ph * 3.14159)
+        cx = -0.2 * w + k * 1.4 * w
+        seg = w * 0.16
+        for i, it in enumerate(glow):
+            half = seg * (1 - i * 0.18) / 2
+            self.bar.coords(it, max(0, cx - half), 0, min(w, cx + half), hgt)
         name = next((x["name"] for x in self.app.s.watches() if x["id"] == sched.running_id), "")
-        self.l_busy.configure(text=f"{name} 확인 중{dots}   {done}/{total}" if name else f"확인 준비 중{dots}")
-        self.b_all.configure(text=f"확인 중 {done}/{total}", state="disabled")
-        self._busy_job = self.after(33, self._busy_tick)
+        step = self.app.progress_last.get(sched.running_id, "") if sched.running_id else ""
+        txt = (f"{name} · {step}" if step else f"{name} 확인 중") if name else "확인 준비 중"
+        if len(txt) > 64:
+            txt = txt[:62] + "…"
+        if self.l_busy.cget("text") != f"{txt}   {done}/{total}  ›":
+            self.l_busy.configure(text=f"{txt}   {done}/{total}  ›")
+        bt = f"진행 상황 {done}/{total}"
+        if self.b_all.cget("text") != bt:
+            self.b_all.configure(text=bt, state="normal")
+        self._busy_job = self.after(anim.FRAME_MS, self._busy_tick)
+
+    def update_live(self, wid):
+        """Redraw just the running watch's card with the new cheapest-so-far."""
+        for card in getattr(self, "_cards", []):
+            if card.w["id"] == wid and card.cv.winfo_exists():
+                card.cv.delete("all")
+                card.n = 0
+                card.draw()
+                return
 
     def refresh(self):
         y = self.list._parent_canvas.yview()[0] if self.list.winfo_children() else 0
@@ -2571,6 +2699,9 @@ class App(ctk.CTk):
 
         self.update_info = None
         self.update_msg = ""
+        self.progress_log: list[dict] = []          # lines of the current / last check batch
+        self.progress_frac: dict[str, float] = {}
+        self.progress_last: dict[str, str] = {}
         self.frameless = (sys.platform == "win32" or os.environ.get("FAREHUNT_FRAMELESS") == "1") \
             and bool(self.s.get("custom_titlebar", True))
         self.maximized = False
@@ -3063,12 +3194,30 @@ class App(ctk.CTk):
         try:
             while True:
                 kind, data = self.events.get_nowait()
-                changed = True
                 wp = self.pages["감시 목록"]
+                if kind == "progress":                 # live lines: no full refresh for these
+                    self.progress_log.append(data)
+                    del self.progress_log[:-400]
+                    if data.get("frac") is not None:
+                        self.progress_frac[data["watch_id"]] = data["frac"]
+                    self.progress_last[data["watch_id"]] = data["text"]
+                    continue
+                if kind == "partial":
+                    data["_flash"] = True
+                    wp.live[data["watch_id"]] = data
+                    if self.current == "감시 목록":
+                        wp.update_live(data["watch_id"])
+                    continue
+                changed = True
                 if kind == "start":
+                    if self.progress_log and time.time() - self.progress_log[-1]["ts"] > 60:
+                        self.progress_log.clear()           # a new round of checks: start a fresh log
+                    wp.live.pop(data.get("watch_id"), None)
                     wp.start_busy()
                 elif kind == "done":
                     wp.just_done.add(data.get("watch_id"))
+                    wp.live.pop(data.get("watch_id"), None)
+
                 if kind == "alert":
                     self.toast_status(data["title"], ACCENT)
                 if kind == "fx":
@@ -3103,7 +3252,7 @@ class App(ctk.CTk):
                     self._refresh_job = None
                     self.refresh_all()
                 self._refresh_job = self.after(1000, run)
-        self.after(700, self._poll)
+        self.after(150, self._poll)
 
     def _tick(self):  # keep "n분 전" labels fresh
         if self.current == "감시 목록" and self.state() != "withdrawn":

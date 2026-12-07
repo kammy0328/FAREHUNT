@@ -150,7 +150,9 @@ class Engine:
         self.sale_hits: set[str] = set()           # watches to check right away after a related sale notice
         self._alt_cache: dict[tuple, tuple[float, dict | None]] = {}
         self._party_cache: dict[tuple, tuple[float, dict | None]] = {}
-        self._sky_cache: dict[tuple, tuple[float, list]] = {}     # fixed dates: Skyscanner reused for a day
+        self._sky_cache: dict[tuple, tuple[float, list]] = {}
+        self._prog: dict[str, dict] = {}           # watch id -> {"done", "total"} while a check runs
+        self._live_min: dict[str, dict] = {}       # watch id -> cheapest offer seen so far in this check     # fixed dates: Skyscanner reused for a day
         self._apify_cache: tuple[float, float | None] = (0.0, None)
         self.patrol_hits: set[str] = set()
 
@@ -300,6 +302,36 @@ class Engine:
             o.extra.update(base=o.price, bag=fee, bag_known=known)
             o.price += fee
 
+    # ------------------------------------------------------------------ live progress
+    def _step(self, w, text, advance=True):
+        """One line of progress for the '확인 중' panel (and the progress bar)."""
+        pr = self._prog.get(w["id"])
+        if pr is not None and advance:
+            pr["done"] = min(pr["done"] + 1, pr["total"])
+        self.on_event("progress", {"watch_id": w["id"], "text": text, "ts": time.time(),
+                                   "frac": (pr["done"] / pr["total"]) if pr else None})
+
+    def _live(self, w, offers, source):
+        """While a check runs: show the cheapest offer found so far, replacing it whenever a cheaper one
+        turns up. Alerts are decided only at the end, on the final best."""
+        if not offers or w["id"] not in self._prog:
+            return
+        if (w["origin"], w["destination"]) != (w.get("_o0", w["origin"]), w.get("_d0", w["destination"])):
+            return                                  # alternative airports etc. are not the watch's own price
+        cand = [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in offers]
+        self._apply_bags(w, cand)
+        self.mark_suspects(cand)
+        best = self._best(cand)
+        if not best:
+            return
+        cur = self._live_min.get(w["id"])
+        if cur is None or best.price < cur["price"]:
+            legs = best.extra.get("legs") or []
+            self._live_min[w["id"]] = {"price": best.price, "source": source, "agent": best.agent,
+                                       "dep": best.depart_date, "ret": best.return_date,
+                                       "flight": " / ".join(l.get("flight") or l.get("airline", "") for l in legs[:2])}
+            self.on_event("partial", dict(self._live_min[w["id"]], watch_id=w["id"]))
+
     def _collect_once(self, w, dep, ret) -> tuple[list[Offer], dict, list[str]]:
         offers, insights, errors = [], {}, []
         srcs = w.get("sources", {})
@@ -307,12 +339,21 @@ class Engine:
         for key in ("google", "skyscanner", "naver"):
             if not srcs.get(key):
                 continue
+            route = f"{dep[5:].replace('-', '/')}" + (f"~{ret[5:].replace('-', '/')}" if ret else " 편도")
+            if w["origin"] != w.get("_o0", w["origin"]) or w["destination"] != w.get("_d0", w["destination"]):
+                route = f"{w['origin']}→{w['destination']} " + route
             ck = (w["id"], w["origin"], w["destination"], dep, ret)
             if key == "skyscanner" and w.get("mode") == "fixed" and self.hot_until.get(w["id"], 0) < time.time():
                 ts, cached = self._sky_cache.get(ck, (0, None))
                 if cached is not None and time.time() - ts < SKY_FIXED_EVERY_H * 3600:
-                    offers += [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in cached]   # reuse, saves Apify
+                    reuse = [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in cached]   # reuse, saves Apify
+                    reuse = [x for x in reuse if passes_time_filter(x, oh, rh)]
+                    offers += reuse
+                    self._step(w, f"{SOURCE_NAMES[key]} {route}: 오늘 받은 결과 재사용 ({len(reuse)}개)")
+                    self._live(w, reuse, key)
                     continue
+            self._step(w, f"{SOURCE_NAMES[key]} {route} 조회 중...", advance=False)
+            t0 = time.time()
             try:
                 if key == "google":
                     o, insights = self.src.google(w, dep, ret)
@@ -325,9 +366,14 @@ class Engine:
                     o = [x for x in o if not x.stops]
                 offers += o
                 self._track(w, key, True)
+                low = min((x.price for x in o), default=None)
+                self._step(w, f"{SOURCE_NAMES[key]} {route}: 조건 맞는 {len(o)}개"
+                              + (f", 최저 {fmt(low)} (수하물 전)" if low else "") + f" · {time.time() - t0:.0f}초")
+                self._live(w, o, key)
             except SourceError as e:
                 errors.append(f"{SOURCE_NAMES[key]}: {e}")
                 self._track(w, key, False, str(e))
+                self._step(w, f"{SOURCE_NAMES[key]} {route}: 실패 · {e}")
         return offers, insights, errors
 
     def _collect(self, w, dep, ret) -> tuple[list[Offer], dict, list[str]]:
@@ -592,6 +638,9 @@ class Engine:
                 cheap = min(sus, key=lambda o: o.price)
                 detail["suspect"] = {"price": cheap.price, "agent": cheap.agent, "rating": cheap.extra.get("agent_rating")}
             detail["grade"] = self._grade_now(w, key, best.price, detail)
+            gl = (detail["grade"] or {}).get("label", "판단 중")
+            self._step(w, f"{dep[5:]}~{(ret or '')[5:]}: 최저 {fmt(best.price)} ({best.source}) · 판정 {gl}"
+                          + (f" · {'역대급' if v.tier == 'mega' else '특가'} 알림 대상" if v.tier else ""))
             good = v.tier or (detail["grade"] and detail["grade"]["grade"] >= 4)
             if good and best.source != "naver_party":
                 detail["party"] = self._party_check(w, best, dep, ret, force=bool(v.tier))
@@ -765,6 +814,8 @@ class Engine:
     def _alt_airport(self, w, dep, ret, ref_price) -> dict | None:
         """Same dates from a nearby alternative airport (Naver, free), ground transfer cost included.
         Checked at most once a day per date pair."""
+        if w.get("alt_airports", True) and w.get("sources", {}).get("naver"):
+            self._step(w, "대체 공항 비교 (하루 한 번)", advance=False)
         if not w.get("alt_airports", True) or not w.get("sources", {}).get("naver"):
             return None
         best = None
@@ -798,6 +849,7 @@ class Engine:
     def _party_check(self, w, best: Offer, dep, ret, force=False) -> dict | None:
         """Cheap seats often run out after one or two: re-check the same trip for the travelling party
         (Naver, free; its prices are per person) and see whether the per-person price still holds."""
+        self._step(w, f"{max(int(w.get('party_size', 2) or 0), int(w['adults']))}명 기준 가격 확인", advance=False)
         n = max(int(w.get("party_size", 2) or 0), int(w["adults"]))
         if n <= 1 or not w.get("sources", {}).get("naver"):
             return None
@@ -858,6 +910,7 @@ class Engine:
     def _confirm_mega(self, w, v, best, per, dep, ret):
         """A once-in-a-while price must hold up: another site agrees within 10%, or a fresh search of the
         same site still shows it (within 3%). Otherwise the alert is downgraded to a normal deal."""
+        self._step(w, f"역대급 후보 {fmt(best.price)}: 다시 확인 중", advance=False)
         others = [o for k, o in per.items() if k != best.source]
         if any(o.price <= best.price * 1.10 for o in others):
             v.reasons.append("다른 사이트에서도 비슷한 가격 확인")
@@ -1166,7 +1219,17 @@ class Engine:
 
     # ------------------------------------------------------------------ public
     def check_watch(self, w: dict) -> str:
+        srcs = sum(bool(w.get("sources", {}).get(k)) for k in ("google", "skyscanner", "naver"))
+        if w["mode"] == "fixed":
+            pairs = [p for p in w.get("date_pairs", []) if p and p[0] > today().isoformat()]
+            total = max(1, len(pairs) * (srcs + 1) + 2)
+        else:
+            total = 6 + srcs
+        self._prog[w["id"]] = {"done": 0, "total": total}
+        self._live_min.pop(w["id"], None)
+        w = dict(w, _o0=w["origin"], _d0=w["destination"])
         self.on_event("start", {"watch_id": w["id"]})
+        self._step(w, f"'{w['name']}' 확인 시작", advance=False)
         try:
             msg = self._check_flex(w) if w["mode"] == "flex" else self._check_fixed(w)
             self._log(w["id"], "ok", msg)
@@ -1181,6 +1244,9 @@ class Engine:
             self._track(w, "_run", False, str(e))
             return f"오류: {e}"
         finally:
+            self._prog.pop(w["id"], None)
+            self._live_min.pop(w["id"], None)
+            self.on_event("progress", {"watch_id": w["id"], "text": "확인 끝", "ts": time.time(), "frac": 1.0})
             self.on_event("done", {"watch_id": w["id"]})
 
     def check_sales(self) -> str:
