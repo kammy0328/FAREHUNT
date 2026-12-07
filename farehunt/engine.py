@@ -142,6 +142,7 @@ class Engine:
         self.hot_until: dict[str, float] = {}     # watch id -> check more often until (sudden drop / sale notice)
         self.sale_hits: set[str] = set()           # watches to check right away after a related sale notice
         self._alt_cache: dict[tuple, tuple[float, dict | None]] = {}
+        self._party_cache: dict[tuple, tuple[float, dict | None]] = {}
 
     GOOGLE_RESERVE = 80   # extra Google searches (one-way combos, re-checks, faster checks) only above this
 
@@ -384,6 +385,13 @@ class Engine:
         if ex.get("signal"):
             sg = ex["signal"]
             lines.append(f"🧭 {sg['label']} · {sg['reason']}")
+        if ex.get("party"):
+            pt = ex["party"]
+            if pt["diff"] <= 2000:
+                lines.append(f"👥 {pt['n']}명이 예약해도 1인당 같은 가격 확인")
+            else:
+                lines.append(f"👥 {pt['n']}명 예약 시 1인당 {fmt(pt['per_person'])} (+{pt['diff']:,.0f}원)"
+                             + ("" if pt["same_flight"] else " · 이 항공편은 남은 좌석 부족") + " · 특가석이 얼마 안 남았을 수 있어요")
         if ex.get("drop_prob"):
             lines.append(f"🎲 {ex['drop_prob']['text']} ({ex['drop_prob']['basis']})")
         if ex.get("alt"):
@@ -495,6 +503,10 @@ class Engine:
             if v.tier == "mega":
                 self._confirm_mega(w, v, best, per, dep, ret)
                 detail["flag"] = v.flag
+            detail["grade"] = self._grade_now(w, key, best.price, detail)
+            good = v.tier or (detail["grade"] and detail["grade"]["grade"] >= 4)
+            if good and best.source != "naver_party":
+                detail["party"] = self._party_check(w, best, dep, ret, force=bool(v.tier))
             self.db.add_obs(w["id"], key, "best", best.price, best.depart_date, best.return_date, best.url, detail)
             fired = self._fire(w, key, v, best, per, extras=detail) if v.tier else False
             tag = f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]" if v.tier else ""
@@ -586,6 +598,9 @@ class Engine:
             detail["flag"] = v.flag
             if rt.return_date:
                 detail["alt"] = self._alt_airport(w, rt.depart_date, rt.return_date, rt.price)
+            detail["grade"] = self._grade_now(w, key, rt.price, detail)
+            if v.tier or (detail["grade"] and detail["grade"]["grade"] >= 4):
+                detail["party"] = self._party_check(w, rt, rt.depart_date, rt.return_date, force=bool(v.tier))
             self.db.add_obs(w["id"], key, "best", rt.price, rt.depart_date, rt.return_date, rt.url, detail)
             summary += f" · 왕복 확인 {fmt(rt.price)} ({SOURCE_NAMES.get(rt.source, rt.source)})"
         elif offers == [] and not errors and (hot or w.get("sources", {}).get("naver")):
@@ -684,6 +699,43 @@ class Engine:
             best = dict(best, save=ref_price - best["total"])
             return best if best["save"] >= 5000 else None
         return None
+
+    def _party_check(self, w, best: Offer, dep, ret, force=False) -> dict | None:
+        """Cheap seats often run out after one or two: re-check the same trip for the travelling party
+        (Naver, free; its prices are per person) and see whether the per-person price still holds."""
+        n = int(w.get("party_size", 2) or 0)
+        if n <= int(w["adults"]) or not w.get("sources", {}).get("naver"):
+            return None
+        ck = (w["id"], dep, ret or "", n)
+        ts, cached = self._party_cache.get(ck, (0, None))
+        if not force and time.time() - ts < 12 * 3600:
+            return cached
+        res = None
+        try:
+            offers = self.src.naver(dict(w, adults=n), dep, ret or "")
+            offers = [o for o in offers if passes_time_filter(o, w.get("outbound_hours"), w.get("return_hours"))]
+            if w["nonstop_only"]:
+                offers = [o for o in offers if not o.stops]
+            self._enrich(offers)
+            self._apply_bags(dict(w, adults=1), offers)       # per-person price incl. one person's bags
+            if offers:
+                def sig(o):
+                    return tuple((l.get("airline", ""), (l.get("dep") or "")[11:16]) for l in (o.extra.get("legs") or []))
+                same = [o for o in offers if sig(o) and sig(o) == sig(best)]
+                pick = min(same or offers, key=lambda o: o.price)
+                res = {"n": n, "per_person": pick.price, "diff": pick.price - best.price, "same_flight": bool(same),
+                       "url": pick.url, "airline": pick.airline}
+        except SourceError as e:
+            self._log(w["id"], "warn", f"{n}명 가격 확인: {e}")
+        self._party_cache[ck] = (time.time(), res)
+        return res
+
+    def _grade_now(self, w, key, price, detail, before=None) -> dict | None:
+        before = before or time.time()
+        hist = self.db.history(w["id"], key, "best", before=before)
+        g = detector.price_grade(price, hist, self.db.all_time_min(w["id"], key, "best", before=before),
+                                 detail.get("expected"), detail.get("flag"), detail.get("drop_prob"))
+        return {"grade": g["grade"], "label": g["label"]} if g else None
 
     def _value_pick(self, offers) -> dict | None:
         pk = value.pick(offers)

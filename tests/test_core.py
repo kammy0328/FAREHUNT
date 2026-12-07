@@ -736,3 +736,25 @@ def test_target_holidays_calendar_update():
     assert g["2027-03-02"]["price"] == 140000
     assert updater.is_newer({"version": "1.9.0", "url": "u"}, "1.8.9")
     assert not updater.is_newer({"version": "1.8.2", "url": "u"}, "1.8.2")
+
+
+def test_scorecard_and_party(env):
+    now = time.time()
+    rows = []
+    # buy verdict 10 days ago, price never fell -> hit; wait verdict 9 days ago, then fell -> hit
+    rows.append({"watch_id": "a", "key": "k", "price": 200000, "ts": now - 10 * DAY, "detail": {"grade": {"grade": 5}}})
+    rows.append({"watch_id": "a", "key": "k", "price": 205000, "ts": now - 8 * DAY, "detail": {}})
+    rows.append({"watch_id": "b", "key": "k", "price": 300000, "ts": now - 9 * DAY, "detail": {"grade": {"grade": 1}}})
+    rows.append({"watch_id": "b", "key": "k", "price": 250000, "ts": now - 6 * DAY, "detail": {}})
+    rows.append({"watch_id": "b", "key": "k", "price": 240000, "ts": now - 1 * DAY, "detail": {"grade": {"grade": 4}}})
+    sc = detector.scorecard(rows, now=now)
+    assert sc["buy"] == [1, 1] and sc["wait"] == [1, 1] and sc["pending"] == 1
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], include_bag=False, sources={"naver": True}, party_size=2)
+    best = Offer("google", 250000, dep, ret)
+    fake.naver = lambda w_, d, r: [Offer("naver", 250000 if w_["adults"] == 1 else 280000, d, r, url="n")]
+    pt = eng._party_check(w, best, dep, ret)
+    assert pt["n"] == 2 and pt["diff"] == 30000
+    assert eng._party_check(dict(w, party_size=0), best, dep, ret) is None

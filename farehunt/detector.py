@@ -389,3 +389,46 @@ def round_trip_grid(out: dict, back: dict, min_n: int, max_n: int, fixed_ret: di
         if best:
             res[d] = best
     return res
+
+
+# ---------------------------------------------------------------- were the verdicts right?
+BUY_LABELS = {"지금이 최저 수준", "지금 사는 걸 추천"}
+WAIT_LABELS = {"더 지켜봐도 돼요"}
+
+
+def scorecard(rows: list[dict], horizon_days: int = 7, drop: float = 0.03, now: float | None = None) -> dict:
+    """Grade past verdicts against what happened next.
+    rows: {'key','price','ts','detail'} of one or more watches (detail = dict).
+    A 'buy' verdict (지금 사세요/싸요 or a buy signal) is right if the price did not fall 3% or more within
+    the next 7 days; a 'wait' verdict (비싸요/조금 비싸요 or 더 지켜봐도 돼요) is right if it did.
+    One verdict per date pair per day counts, and only once 7 days have passed."""
+    now = now or time.time()
+    by_key: dict[str, list] = {}
+    for r in rows:
+        by_key.setdefault(f"{r.get('watch_id', '')}|{r['key']}", []).append(r)
+    res = {"buy": [0, 0], "wait": [0, 0], "pending": 0}
+    for rs in by_key.values():
+        rs.sort(key=lambda r: r["ts"])
+        seen_days = set()
+        for i, r in enumerate(rs):
+            d = r.get("detail") or {}
+            g = (d.get("grade") or {}).get("grade")
+            sig = (d.get("signal") or {}).get("label")
+            kind = "buy" if (g is not None and g >= 4) or sig in BUY_LABELS else \
+                ("wait" if (g is not None and 1 <= g <= 2) or sig in WAIT_LABELS else None)
+            if not kind:
+                continue
+            day = int(r["ts"] // 86400)
+            if (day, kind) in seen_days:
+                continue
+            seen_days.add((day, kind))
+            if now - r["ts"] < horizon_days * 86400:
+                res["pending"] += 1
+                continue
+            later = [x["price"] for x in rs[i + 1:] if r["ts"] < x["ts"] <= r["ts"] + horizon_days * 86400]
+            if not later:
+                continue
+            fell = min(later) <= r["price"] * (1 - drop)
+            res[kind][1] += 1
+            res[kind][0] += (not fell) if kind == "buy" else fell
+    return res

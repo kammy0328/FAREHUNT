@@ -391,6 +391,15 @@ class WatchEditor(ctk.CTkToplevel):
         self.v_alt = ctk.BooleanVar(value=w.get("alt_airports", True))
         ctk.CTkCheckBox(s, text="대체 공항도 비교 (예: 청주, 고베 · 네이버로 하루 한 번, 이동비 포함)", variable=self.v_alt,
                         font=font(12), fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(8, 0))
+        pf = ctk.CTkFrame(s, fg_color="transparent")
+        pf.pack(fill="x", pady=(8, 0))
+        label(pf, "동행 인원 확인", 12).pack(side="left")
+        self.o_party = ctk.CTkOptionMenu(pf, values=["끔", "2명", "3명", "4명"], width=90, font=font(12),
+                                         fg_color=CARD_HI, button_color=CARD_HI, button_hover_color=LINE)
+        ps = int(w.get("party_size", 2) or 0)
+        self.o_party.set(f"{ps}명" if ps >= 2 else "끔")
+        self.o_party.pack(side="left", padx=(10, 8))
+        label(pf, "좋은 가격이면 이 인원으로도 같은 가격인지 네이버로 한 번 더 확인", 11, FAINT).pack(side="left")
         self.l_cost = label(s, "", 11, MUTED, justify="left", wraplength=580)
         self.l_cost.pack(anchor="w", pady=(8, 0))
 
@@ -550,6 +559,8 @@ class WatchEditor(ctk.CTkToplevel):
         w["adaptive"] = self.v_adapt.get()
         w["nearby_days"] = 2 if self.v_near.get() else 0
         w["alt_airports"] = self.v_alt.get()
+        pv = self.o_party.get()
+        w["party_size"] = 0 if pv == "끔" else int(pv.rstrip("명"))
         w["name"] = self.e_name.get().strip() or self._auto_name(w["origin"], w["destination"], w["mode"])
         w["note"] = self.e_note.get().strip()
         return w
@@ -1006,7 +1017,7 @@ class CardCanvas:
         else:
             y = self.best_hint(x, y, maxw, d)
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=url: webbrowser.open(u), True)
-        n_more = sum(bool(v) for v in (d.get("signal"), d.get("drop_prob"), d.get("weekday"), d.get("alt"),
+        n_more = sum(bool(v) for v in (d.get("signal"), d.get("drop_prob"), d.get("weekday"), d.get("alt"), d.get("party"),
                                        d.get("value_pick"), d.get("nearby"), hol))
         lx = x + bw + px(18)
         if n_more:
@@ -1026,8 +1037,20 @@ class CardCanvas:
             y += bh + px(6)
         return y
 
+    def party_line(self, x, y, maxw, pt):
+        if pt["diff"] <= 2000:
+            return self.info_line(x, y, maxw, f"{pt['n']}명", f"{pt['n']}명이 예약해도 1인당 같은 가격이에요")
+        _, lw, lh = self.text(x, y, f"{pt['n']}명 주의", 9, WARN, True)
+        txt = (f"{pt['n']}명이면 1인당 {pt['per_person']:,.0f}원 (+{pt['diff']:,.0f}원)"
+               + ("" if pt["same_flight"] else " · 이 항공편은 좌석 부족") + " · 특가석이 얼마 안 남았을 수 있어요")
+        _, _, th = self.text(x + lw + px(10), y, txt, 9, WARN, width=max(px(120), maxw - lw - px(10)))
+        return y + max(lh, th) + px(6)
+
     def best_hint(self, x, y, maxw, d):
         """Collapsed card: only the single most useful money-saving hint."""
+        pt = d.get("party")
+        if pt and pt["diff"] > 2000:
+            return self.party_line(x, y, maxw, pt)
         cands = []
         if d.get("alt"):
             al = d["alt"]
@@ -1312,6 +1335,8 @@ class CardCanvas:
             if first_reason:
                 self.text(cx + px(4), y + px(2), first_reason, 9, FAINT)
             y += h_ + px(8)
+        if d.get("party"):
+            y = self.party_line(x, y, maxw, d["party"])
         dp = d.get("drop_prob")
         if dp:
             y = self.info_line(x, y, maxw, "추가 하락", f"{dp['text']}  ({dp['basis']})")
@@ -2207,6 +2232,29 @@ class StatusPage(ctk.CTkFrame):
         self._load_usage(force)
 
         # ---- watches
+        box = self._section("판정 성적표 · 최근 90일")
+        from . import detector
+        sc = detector.scorecard(app.db.verdict_rows(90))
+        any_ = False
+        for kind, title, rule in (("buy", "사라는 판정", "지금 사세요·싸요 판정 뒤 7일 안에 3% 넘게 더 싸지지 않았으면 적중"),
+                                  ("wait", "기다리라는 판정", "비싸요·조금 비싸요 판정 뒤 7일 안에 3% 넘게 내려갔으면 적중")):
+            hit, n = sc[kind]
+            r = tk.Frame(box, bg=CARD)
+            r.pack(fill="x", padx=px(16), pady=px((10, 0)))
+            T(r, title, 10, TEXT, True, bg=CARD, width=14).pack(side="left")
+            if n:
+                any_ = True
+                pct = hit / n * 100
+                col = GOOD if pct >= 70 else (WARN if pct >= 50 else BAD)
+                T(r, f"{pct:.0f}%", 10, col, True, bg=CARD, width=6).pack(side="left")
+                T(r, f"{n}번 중 {hit}번 적중", 9, MUTED, bg=CARD).pack(side="left")
+            else:
+                T(r, "아직 채점할 판정이 없어요", 9, FAINT, bg=CARD).pack(side="left")
+            T(box, rule, 8, FAINT, bg=CARD).pack(anchor="w", padx=px(16), pady=px((2, 0)))
+        T(box, (f"채점 대기 {sc['pending']}건 · " if sc["pending"] else "") +
+          "판정 뒤 7일이 지나야 채점돼요" + ("" if any_ else ". 기록이 쌓이면 판정을 얼마나 믿어도 되는지 보여줘요"),
+          9, MUTED, bg=CARD).pack(anchor="w", padx=px(16), pady=px((10, 12)))
+
         box = self._section("감시 일정")
         for w in app.s.watches():
             r = tk.Frame(box, bg=CARD)

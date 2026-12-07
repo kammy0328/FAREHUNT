@@ -167,6 +167,17 @@ class DB:
     def log(self, watch_id, level, message):
         self._exec("INSERT INTO runs(watch_id,ts,level,message) VALUES (?,?,?,?)", (watch_id, time.time(), level, message))
 
+    def verdict_rows(self, days=90):
+        import json as _json
+        rows = self._all("SELECT watch_id, key, price, ts, detail FROM observations WHERE source='best' AND ts>=? ORDER BY ts",
+                         (time.time() - days * DAY,))
+        for r in rows:
+            try:
+                r["detail"] = _json.loads(r["detail"]) if r["detail"] else {}
+            except (ValueError, TypeError):
+                r["detail"] = {}
+        return rows
+
     def add_source_event(self, source, ok, message=""):
         self._exec("INSERT INTO source_events(source, ts, ok, message) VALUES (?,?,?,?)",
                    (source, time.time(), 1 if ok else 0, (message or "")[:300]))

@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import atexit
+import threading
 import time
 
 from .base import Offer, SourceError, UA, make_leg
@@ -139,27 +141,105 @@ def _driver():
     raise SourceError("브라우저 실행 실패 (" + " / ".join(errors) + ")")
 
 
+# One headless browser is kept open and reused between searches: starting Edge takes
+# 5-15 s and most of a run's Naver searches come back to back. It is closed after a few idle
+# minutes, recycled every MAX_USES searches, and replaced whenever it stops responding.
+_LOCK = threading.RLock()
+_POOL = {"driver": None, "uses": 0, "last": 0.0, "reaper": None}
+MAX_USES = 30
+IDLE_CLOSE = 300
+
+
+def close_browser():
+    with _LOCK:
+        d, _POOL["driver"] = _POOL["driver"], None
+        if d is not None:
+            try:
+                d.quit()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _reaper():
+    while True:
+        time.sleep(30)
+        with _LOCK:
+            if _POOL["driver"] is not None and time.time() - _POOL["last"] > IDLE_CLOSE:
+                close_browser()
+
+
+def _get_driver():
+    d = _POOL["driver"]
+    if d is not None:
+        try:
+            _ = d.current_url              # still alive?
+        except Exception:  # noqa: BLE001
+            close_browser()
+            d = None
+    if d is not None and _POOL["uses"] >= MAX_USES:
+        close_browser()
+        d = None
+    if d is None:
+        d = _POOL["driver"] = _driver()
+        _POOL["uses"] = 0
+        _POOL["last"] = time.time()
+        if _POOL["reaper"] is None:
+            _POOL["reaper"] = threading.Thread(target=_reaper, daemon=True)
+            _POOL["reaper"].start()
+    _POOL["uses"] += 1
+    return d
+
+
+atexit.register(close_browser)
+
+
 def search(origin, dest, depart, ret="", adults=1, wait=60):
+    """Prices are per person (Naver shows the adult fare even for several adults)."""
+    with _LOCK:
+        try:
+            return _search(origin, dest, depart, ret, adults, wait)
+        except SourceError:
+            raise
+        except Exception:  # broken browser session: start a fresh one and try once more
+            close_browser()
+            return _search(origin, dest, depart, ret, adults, wait)
+        finally:
+            _POOL["last"] = time.time()
+
+
+def _search(origin, dest, depart, ret, adults, wait):
     from selenium.webdriver.common.by import By
 
     url = build_url(origin, dest, depart, ret, adults)
-    driver = _driver()
-    try:
+    driver = _get_driver()
+    if True:
+        driver.get("about:blank")           # never read the previous search's page
         driver.get(url)
-        offers, last_n, stable = [], -1, 0
+        # Cheap stability check: watch the page text length inside the browser (an int, not the whole
+        # page) and only pull and parse the full text once it has stopped changing.
+        offers, text = [], ""
         deadline = time.time() + wait
-        text = ""
+        last_len, stable = -1, 0
         while time.time() < deadline:
-            time.sleep(3)
-            text = driver.find_element(By.TAG_NAME, "body").text
-            offers = parse_cards(text, depart, ret, url)
-            if offers and len(offers) == last_n:
+            time.sleep(1.0)
+            try:
+                n = driver.execute_script("return document.body ? document.body.innerText.length : 0")
+            except Exception:  # noqa: BLE001
+                n = -1
+            if n == last_len and n > 2000:
                 stable += 1
-                if stable >= 2:  # same result count three polls in a row -> finished loading
-                    break
             else:
                 stable = 0
-            last_n = len(offers)
+            last_len = n
+            if stable >= 3:
+                text = driver.find_element(By.TAG_NAME, "body").text
+                offers = parse_cards(text, depart, ret, url)
+                if offers:
+                    break
+                stable = 0
+        if not offers:
+            text = driver.find_element(By.TAG_NAME, "body").text
+            offers = parse_cards(text, depart, ret, url)
         if not offers:
             if "자동입력" in text or "captcha" in text.lower():
                 raise SourceError("네이버 봇 확인 화면이 떠서 건너뛰었어요")
@@ -167,8 +247,3 @@ def search(origin, dest, depart, ret="", adults=1, wait=60):
                 return []
             raise SourceError("네이버 결과에서 가격을 찾지 못했어요 (화면 구조 변경 가능)")
         return offers
-    finally:
-        try:
-            driver.quit()
-        except Exception:
-            pass
