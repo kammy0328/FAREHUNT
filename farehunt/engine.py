@@ -709,10 +709,14 @@ class Engine:
             return "유류할증료: 다음 달 공지 확인됨"
         if t.day < 10:
             return "유류할증료: 다음 달 공지 전"
+        if time.time() < float(self.s.get("fuel_blocked_until") or 0):
+            return "유류할증료: 공지 페이지가 자동 접속을 막아서 쉬는 중 (설정에서 직접 입력할 수 있어요)"
         try:
             got = fuel.fetch(nm)
         except fuel.Unavailable as e:
             self.db.add_source_event("fuel", str(e) == "아직 공지 전", str(e))
+            if "HTTP 403" in str(e) or "HTTP 429" in str(e):      # the site refuses automated visits: back off
+                self.s.set("fuel_blocked_until", time.time() + 7 * 86400)
             return f"유류할증료: {e}"
         info = {"month": nm.strftime("%Y-%m"), "url": fuel.notice_url(nm), "ts": time.time(),
                 **{k: list(v) for k, v in got.items()}}
