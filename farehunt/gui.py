@@ -736,8 +736,9 @@ class ChartWindow(ctk.CTkToplevel):
         self.attributes("-alpha", 0.0)
         self.configure(fg_color=BG)
         self.transient(app)
-        img = chart.render(chart.watch_series(app.db, w), w["name"], chart.subtitle(w), scale=max(2, round(UI["s"] * 2)),
-                           tr=chart_tr())
+        ser = chart.watch_series(app.db, w)
+        img = chart.render(ser, w["name"], chart.subtitle(w) + " · 점선은 앞으로 2주 예상 범위", scale=max(2, round(UI["s"] * 2)),
+                           tr=chart_tr(), forecast=chart.watch_forecast(w, ser, app.engine.rise_curve(), app.engine.is_peak))
         cimg = ctk.CTkImage(light_image=img, dark_image=img, size=(960, 440))
         ctk.CTkLabel(self, image=cimg, text="").pack(padx=12, pady=12)
         self._img = cimg
@@ -918,7 +919,7 @@ class CardCanvas:
             msg, col = f"일본 사이트 {yen} ≈ {r['price']:,.0f}원  ·  한국 판매가보다 {diff:,.0f}원 쌈", GOOD
         else:
             msg, col = f"일본 사이트 {yen} ≈ {r['price']:,.0f}원  ·  한국 판매가가 {-diff:,.0f}원 더 쌈", FAINT
-        _, tw, th = self.text(x, y, "🇯🇵", 9, col)
+        tw, th = self.chip(x, y - px(2), "일본가", col, GOOD_BG if diff > 0 else CARD_HI)
         _, mw, _ = self.text(x + tw + px(6), y, msg, 9, col, bold=diff > 0)
         if r["url"]:
             self.link(x + tw + mw + px(14), y, "열기 ›", lambda u=r["url"]: notify.open_url(u), color=ACCENT)
@@ -1336,9 +1337,20 @@ class CardCanvas:
             cw_, _ = self.link(rx - dw - ew - px(32), y + px(5), "달력", lambda: PriceCalendar(self.app, w), MUTED, TEXT,
                                anchor="ne")
             cw_ += px(16)
-        self.button(rx - dw - ew - cw_ - px(32), y, "지금 확인", lambda: page._run(w), anchor="ne")
+        if not w.get("archived"):
+            self.button(rx - dw - ew - cw_ - px(32), y, "지금 확인", lambda: page._run(w), anchor="ne")
         y += max(nh, th) + px(8)
 
+        if w.get("archived"):
+            past = ", ".join(date_txt(p[0], p[1] if len(p) > 1 else "") for p in (w.get("past_pairs") or [])[-3:])
+            y += px(6)
+            _, _, h_ = self.text(x, y, "출발일이 지나 보관됨" + (f" · {past}" if past else "")
+                                 + " · 편집에서 새 날짜를 넣으면 다시 감시해요", 9, FAINT)
+            y += h_ + pad
+            H = y
+            self.cv.coords(bg, *self._round_pts(1, 1, W - 1, H - 1, px(14)))
+            self.cv.configure(height=H)
+            return self.cv
         cond = [f"{city_name(w['origin'])} → {city_name(w['destination'])}",
                 "상시 감시" if w["mode"] == "flex" else "날짜 지정", self._interval_txt(),
                 "수하물 포함" if w.get("include_bag") else "수하물 제외"]
@@ -1434,11 +1446,15 @@ class CardCanvas:
     def _chart(self, x, y, top, W, pad, narrow, chart_w, chart_h, series):
         from . import chart
         w, page = self.w, self.page
-        key = (w["id"], repr(series), i18n.lang(), chart_w, chart_h, UI["s"])
+        key = (w["id"], repr(series), i18n.lang(), chart_w, chart_h, UI["s"], dt.date.today())
         photo = _CHART_CACHE.get(key)
         if photo is None:
+            try:
+                fc = chart.watch_forecast(w, series, self.page.app.engine.rise_curve(), self.page.app.engine.is_peak)
+            except Exception:  # noqa: BLE001
+                fc = None
             img = chart.render(series, size=(380, 160), compact=True, bg=(21, 23, 28), tr=chart_tr(),
-                               scale=max(2, round(UI["s"] * 2)))
+                               scale=max(2, round(UI["s"] * 2)), forecast=fc)
             photo = ImageTk.PhotoImage(img.resize((chart_w, chart_h), Image.LANCZOS))
             if len(_CHART_CACHE) > 24:
                 _CHART_CACHE.clear()

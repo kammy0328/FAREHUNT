@@ -145,11 +145,10 @@ def return_leg(api_key, origin, dest, depart, ret, departure_token, adults=1, no
     return leg
 
 
-def booking_page(api_key, origin, dest, depart, ret, booking_token, adults=1, currency="KRW",
-                 timeout=20) -> dict | None:
-    """The 'book with ...' options for one chosen itinerary. Returns {"name", "url", "post"} for the first
-    option sold as one ticket (airline's own site first). Opening it lands on the seller's booking page
-    with the flights already selected."""
+def booking_options(api_key, origin, dest, depart, ret, booking_token, adults=1, currency="KRW",
+                    timeout=20) -> list[dict]:
+    """Every seller of one chosen itinerary (airline site and travel agencies), cheapest first.
+    [{"name", "price", "airline", "url", "post"}]"""
     params = build_params(api_key, origin, dest, depart, ret, adults, currency=currency)
     params["booking_token"] = booking_token
     for k in ("sort_by", "stops"):
@@ -158,17 +157,34 @@ def booking_page(api_key, origin, dest, depart, ret, booking_token, adults=1, cu
         data = requests.get(ENDPOINT, params=params, timeout=timeout).json()
     except Exception as e:
         raise SourceError(f"SerpApi 예약 링크 조회 실패: {e}") from e
-    opts = []
+    if data.get("error"):
+        raise SourceError(f"SerpApi: {data['error']}")
+    out = []
     for o in data.get("booking_options") or []:
-        t = o.get("together") or o.get("departing")
-        br = (t or {}).get("booking_request") or {}
-        if br.get("url"):
-            opts.append((0 if t.get("airline") else 1, t.get("price") or 0, t.get("book_with", ""), br))
+        t = o.get("together")
+        if not t:                       # sold as two separate tickets: not comparable as one price
+            continue
+        br = t.get("booking_request") or {}
+        out.append({"name": t.get("book_with", ""), "price": float(t.get("price") or 0) or None,
+                    "airline": bool(t.get("airline")), "url": br.get("url", ""), "post": br.get("post_data") or ""})
+    out.sort(key=lambda x: (x["price"] is None, x["price"] or 0))
+    return out
+
+
+def booking_page(api_key, origin, dest, depart, ret, booking_token, adults=1, currency="KRW",
+                 timeout=20, options: list[dict] | None = None) -> dict | None:
+    """The page to open for a 역대급 deal: the airline's own checkout when it sells this itinerary,
+    otherwise the cheapest seller. Opening it lands on the booking page with the flights selected."""
+    opts = options if options is not None else booking_options(api_key, origin, dest, depart, ret,
+                                                                booking_token, adults, currency, timeout)
+    opts = [o for o in opts if o.get("url")]
     if not opts:
         return None
-    opts.sort(key=lambda x: (x[0], x[1]))
-    _, _, name, br = opts[0]
-    return {"name": name, "url": br["url"], "post": br.get("post_data") or ""}
+    air = [o for o in opts if o["airline"]]
+    cheapest = opts[0]
+    pick = air[0] if air and (not cheapest["price"] or not air[0]["price"]
+                              or air[0]["price"] <= cheapest["price"] * 1.02) else cheapest
+    return {"name": pick["name"], "url": pick["url"], "post": pick["post"]}
 
 
 def booking_launcher(page: dict, folder: str) -> str:

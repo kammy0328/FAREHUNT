@@ -597,3 +597,47 @@ def bucket_steps(series: list[tuple[float, float]], days: int = 14, now: float |
         return None
     return {"steps": steps, "added": added, "last_ts": last_ts, "last_up": last_up,
             "first": s[0][1], "now": s[-1][1]}
+
+
+def ratio_at(curve: dict, days_left: int, peak: bool = False) -> float:
+    """Typical price relative to the early (6+ weeks out) price, this many days before departure."""
+    known = [b for b in RISE_BINS if curve.get(b, (0, 0))[1] >= 5]
+    if len(known) >= 3 and known[0] == RISE_BINS[0]:
+        for b in RISE_BINS:
+            if b[0] <= days_left <= b[1] and b in curve:
+                return curve[b][0]
+        return 1.0
+    lead = PRIOR_LEAD_PEAK if peak else PRIOR_LEAD
+    top = 1.25 if peak else 1.15
+    if days_left >= lead:
+        return 1.0
+    return 1.0 + (top - 1.0) * (1 - days_left / lead)
+
+
+def forecast(daily: list[tuple], depart: str, curve: dict, peak: bool = False, days: int = 14,
+             today=None) -> list[tuple]:
+    """Expected daily price for the next `days` days (until departure) with a likely range.
+    daily: [(date, price)] oldest first. Returns [(date, mid, low, high)], starting with today's point."""
+    import datetime as _dt
+    if len(daily) < 2 or not depart:
+        return []
+    try:
+        dep = _dt.date.fromisoformat(depart[:10])
+    except ValueError:
+        return []
+    today = today or _dt.date.today()
+    last_d, last_p = daily[-1]
+    dl_now = (dep - today).days
+    if dl_now <= 0:
+        return []
+    r_now = ratio_at(curve, dl_now, peak) or 1.0
+    chg = [abs(b[1] / a[1] - 1) for a, b in zip(daily[-15:], daily[-14:]) if a[1]]
+    vol = statistics.median(chg) if chg else 0.02
+    vol = min(max(vol, 0.01), 0.08)
+    out = [(today, last_p, last_p, last_p)]
+    for k in range(1, min(days, dl_now) + 1):
+        d = today + _dt.timedelta(days=k)
+        mid = last_p * ratio_at(curve, dl_now - k, peak) / r_now
+        spread = mid * vol * (k ** 0.5)
+        out.append((d, mid, max(mid - spread, mid * 0.75), mid + spread))
+    return out

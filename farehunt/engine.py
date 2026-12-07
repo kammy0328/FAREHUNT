@@ -114,7 +114,12 @@ class Sources:
     def google_booking(self, w, offer):
         return google.booking_page(self.s.get("serpapi_key"), w["origin"], w["destination"], offer.depart_date,
                                    offer.return_date, offer.extra.get("booking_token"), per_person(w),
-                                   self.s.get("currency"))
+                                   self.s.get("currency"), options=offer.extra.get("_sellers"))
+
+    def google_sellers(self, w, offer):
+        return google.booking_options(self.s.get("serpapi_key"), w["origin"], w["destination"], offer.depart_date,
+                                      offer.return_date, offer.extra.get("booking_token"), per_person(w),
+                                      self.s.get("currency"))
 
     def google_return(self, w, offer):
         rh = w.get("return_hours")
@@ -483,6 +488,7 @@ class Engine:
         else:
             opened_early = False
         self._complete_legs(w, best)
+        sl_line = self.sellers_line(self._sellers(w, best)) if not combo else None
         head = "🔥 <b>역대급 특가</b>" if mega else "💸 <b>특가</b>"
         if verdict.flag == "error":
             head = "🚨 <b>오류 운임 의심</b> · 빨리 확인하세요" if mega else "🚨 <b>비정상 저가</b> (재확인 안 됨)"
@@ -575,6 +581,8 @@ class Engine:
             vp = ex["value_pick"]
             fl = " / ".join(l.get("flight") or l.get("airline", "") for l in vp.get("legs") or [])
             lines.append(f"💡 가성비 추천 {html.escape(fl)} {fmt(vp['price'])} (+{vp['extra_cost']:,.0f}원 · {', '.join(vp['why'])})")
+        if sl_line:
+            lines.append(sl_line)
         lines += extra_lines or []
         text = "\n".join(lines)
         title = f"{'역대급 특가' if mega else '특가'} {fmt(best.price)} · {w['name']}"
@@ -608,7 +616,15 @@ class Engine:
     @staticmethod
     def flight_sig(o: Offer) -> str | None:
         legs = o.extra.get("legs") or []
-        fl = [str(l.get("flight") or "").replace(" ", "") for l in legs]
+        fl = []
+        for l in legs:                       # flight number, or airline + departure time (Naver has no numbers)
+            f = str(l.get("flight") or "").split(",")[0].replace(" ", "")
+            if not f:
+                a = str(l.get("airline") or "").split(",")[0].strip()
+                d_ = str(l.get("dep") or "")
+                t_ = d_[11:16] if len(d_) >= 16 else d_[:5]
+                f = f"{a} {t_}" if a and t_ else ""
+            fl.append(f)
         if not legs or not all(fl):
             return None
         return "/".join(fl) + f"@{o.depart_date}" + (f"~{o.return_date}" if o.return_date else "")
@@ -652,7 +668,7 @@ class Engine:
                                         f"{ps[-1][1] - ps[-2][1]:,.0f}원 올랐어요")
         return out or None
 
-    def _deadline(self, dep, ret=None) -> dict | None:
+    def rise_curve(self) -> dict:
         ts, curve = getattr(self, "_curve_cache", (0, None))
         if curve is None or time.time() - ts > 6 * 3600:
             try:
@@ -660,15 +676,22 @@ class Engine:
             except Exception:  # noqa: BLE001
                 curve = {}
             self._curve_cache = (time.time(), curve)
+        return curve
+
+    @staticmethod
+    def is_peak(dep, ret=None) -> bool:
         try:
             from . import holidays_kr_jp
-            peak = bool(holidays_kr_jp.near_trip(dep, ret or None))
+            if holidays_kr_jp.near_trip(dep, ret or None):
+                return True
         except Exception:  # noqa: BLE001
-            peak = False
+            pass
         d = dt.date.fromisoformat(dep)
-        peak = peak or (d.month == 12 and d.day >= 20) or (d.month == 1 and d.day <= 3) \
+        return (d.month == 12 and d.day >= 20) or (d.month == 1 and d.day <= 3) \
             or (d.month == 7 and d.day >= 20) or (d.month == 8 and d.day <= 20)
-        return detector.buy_deadline(curve, dep, today(), peak)
+
+    def _deadline(self, dep, ret=None) -> dict | None:
+        return detector.buy_deadline(self.rise_curve(), dep, today(), self.is_peak(dep, ret))
 
     def _deadline_remind(self, w, key, dl: dict | None, best: Offer, grade: dict | None):
         """Telegram nudge 3 days before, the day before and on the buy-by date (once each)."""
@@ -692,6 +715,47 @@ class Engine:
             sent[sig] = time.time()
             self.s.set("deadline_sent", sent)
 
+    def _sellers(self, w, best: Offer) -> dict | None:
+        """Airline's own site vs travel agencies for this exact itinerary (Google results only; one extra
+        Google search, only when an alert is going out)."""
+        if "_sellers_sum" in best.extra:
+            return best.extra["_sellers_sum"]
+        best.extra["_sellers_sum"] = None
+        fn = getattr(self.src, "google_sellers", None)
+        if best.source != "google" or not best.extra.get("booking_token") or not fn:
+            return None
+        try:
+            opts = fn(w, best) or []
+        except Exception as e:  # noqa: BLE001
+            self.db.log(w["id"], "warn", f"판매처 비교 실패: {e}")
+            return None
+        best.extra["_sellers"] = opts
+        priced = [o for o in opts if o.get("price")]
+        if not priced:
+            return None
+        air = next((o for o in priced if o["airline"]), None)
+        ota = next((o for o in priced if not o["airline"]), None)
+        sm = {"airline": air and {"name": air["name"], "price": air["price"]},
+              "ota": ota and {"name": ota["name"], "price": ota["price"]},
+              "n": len(priced)}
+        best.extra["_sellers_sum"] = sm
+        return sm
+
+    @staticmethod
+    def sellers_line(sm: dict | None) -> str | None:
+        if not sm:
+            return None
+        a, o = sm.get("airline"), sm.get("ota")
+        if a and o:
+            d = a["price"] - o["price"]
+            tail = (f" → 여행사가 {d:,.0f}원 쌈 (변경·환불 조건 확인)" if d >= 1000
+                    else f" → 항공사 직판이 {-d:,.0f}원 쌈" if d <= -1000 else " → 거의 같아요, 직판 추천")
+            return (f"🏷 판매처 비교 (운임만, 1인): {html.escape(a['name'])} 직판 {fmt(a['price'])} · "
+                    f"{html.escape(o['name'])} {fmt(o['price'])}{tail}")
+        if a:
+            return f"🏷 {html.escape(a['name'])} 직판 {fmt(a['price'])} (다른 판매처 없음)"
+        return f"🏷 항공사 직판 없음 · 최저 판매처 {html.escape(o['name'])} {fmt(o['price'])}"
+
     def _open_booking(self, w, best: Offer, combo: dict | None = None):
         """역대급: open the booking page in the browser right away. Google results go one step further,
         to the seller's own page with these flights already selected; one-way combos open both tickets."""
@@ -704,6 +768,7 @@ class Engine:
         try:
             if best.source == "google":
                 self._complete_legs(w, best)          # round trips: the return leg carries the booking token
+                self._sellers(w, best)
                 fn = getattr(self.src, "google_booking", None)
                 if fn and best.extra.get("booking_token"):
                     page = fn(w, best)
@@ -1920,7 +1985,8 @@ class Engine:
             series = chart.watch_series(self.db, w)
             if not series:
                 continue
-            img = chart.render(series, w["name"], chart.subtitle(w))
+            img = chart.render(series, w["name"], chart.subtitle(w),
+                               forecast=chart.watch_forecast(w, series, self.rise_curve(), self.is_peak))
             try:
                 notify.telegram_photo(token, chat, chart.to_png(img), w["name"])
             except Exception as e:

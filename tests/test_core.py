@@ -1127,3 +1127,50 @@ def test_selling_detected_in_check(env, monkeypatch):
     d = json.loads(row["detail"])
     assert d["selling"]["steps"] == 1 and "LJ281" in d["selling"]["text"]
     assert d["deadline"]["lead"] in (21, 35)
+
+
+def test_sellers_compare_in_alert(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ""]], include_bag=False, outbound_hours=None,
+                  return_hours=None, auto_open_on_mega=False,
+                  sources={"google": True, "skyscanner": False, "naver": False})
+    seed_history(db, w["id"], f"{dep}|", 200000)
+    fake.g_price = 100000
+    orig = fake.google
+
+    def g(ww, d, r):
+        offers, ins = orig(ww, d, r)
+        for o in offers:
+            o.extra["booking_token"] = "TOK"
+        return offers, ins
+    monkeypatch.setattr(fake, "google", g)
+    fake.google_sellers = lambda ww, o: [
+        {"name": "트립닷컴", "price": 96000, "airline": False, "url": "u", "post": ""},
+        {"name": "제주항공", "price": 100000, "airline": True, "url": "u2", "post": ""}]
+    eng.check_watch(w)
+    msg = sent[-1][2]
+    assert "제주항공 직판 100,000원" in msg and "트립닷컴 96,000원" in msg and "여행사가 4,000원 쌈" in msg
+
+
+def test_forecast_band_and_render():
+    from farehunt import chart, detector
+    today_ = dt.date.today()
+    dep = (today_ + dt.timedelta(days=20)).isoformat()
+    daily = [(today_ - dt.timedelta(days=k), 100000 + k * 100) for k in range(10, -1, -1)]
+    fc = detector.forecast(daily, dep, {}, False, 14)
+    assert len(fc) == 15 and fc[0][1] == daily[-1][1]
+    assert fc[-1][1] > fc[0][1]                 # inside 3 weeks of departure: expected to rise
+    assert all(lo <= mid <= hi for _, mid, lo, hi in fc)
+    img = chart.render({"a": daily}, "t", forecast={"a": fc}, scale=1)
+    assert img.size == (960, 440)
+
+
+def test_flight_sig_without_numbers():
+    from farehunt.engine import Engine
+    from farehunt.sources.base import make_leg
+    o = Offer("naver", 1, "2027-02-07", "", extra={"legs": [make_leg(airline="진에어", dep="07:40")]})
+    assert Engine.flight_sig(o) == "진에어 07:40@2027-02-07"
+    o2 = Offer("google", 1, "2027-02-07", "", extra={"legs": [make_leg(airline="진에어", flight="LJ 281",
+                                                                       dep="2027-02-07T07:40")]})
+    assert Engine.flight_sig(o2) == "LJ281@2027-02-07"

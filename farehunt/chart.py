@@ -46,7 +46,9 @@ def daily_min(rows: list[dict]) -> list[tuple[dt.date, float]]:
 
 
 def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subtitle: str = "",
-           size=(960, 440), scale=2, compact=False, bg=BG, tr=None) -> Image.Image:
+           size=(960, 440), scale=2, compact=False, bg=BG, tr=None,
+           forecast: dict[str, list[tuple]] | None = None) -> Image.Image:
+    """forecast: {series name: [(date, mid, low, high)]} drawn as a faint band + dashed line after the data."""
     """tr: optional translator for on-screen text (the app's Japanese mode). Telegram images stay Korean."""
     ja = tr is not None
     t = tr or (lambda x: x)
@@ -64,13 +66,15 @@ def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subt
     if subtitle:
         d.text((24 * scale, 44 * scale), subtitle, font=f_small, fill=MUTED)
 
+    forecast = {t(k): v for k, v in (forecast or {}).items() if v}
     pts = [(x, y) for s in series.values() for x, y in s]
+    fpts = [(f[0], f[2]) for fc in forecast.values() for f in fc] + [(f[0], f[3]) for fc in forecast.values() for f in fc]
     if not pts:
         msg = t("가격 기록이 쌓이면 여기에 추이가 보여요")
         d.text(((W - d.textlength(msg, font=f_small)) / 2, H / 2 - 8 * scale), msg, font=f_small, fill=MUTED)
         return img
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
+    xs = [p[0] for p in pts + fpts]
+    ys = [p[1] for p in pts + fpts]
     x0, x1 = min(xs), max(xs)
     if x0 == x1:
         x0 -= dt.timedelta(days=1)
@@ -102,6 +106,28 @@ def render(series: dict[str, list[tuple[dt.date, float]]], title: str = "", subt
         d.text((X(v) - d.textlength(lab, font=f_tick) / 2, H - pad_b + (6 if compact else 12) * scale), lab,
                font=f_tick, fill=MUTED)
         k += step
+
+    names = list(series.keys())
+    if forecast:                                 # bands first, under the price lines
+        over = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        od = ImageDraw.Draw(over)
+        for name, fc in forecast.items():
+            c = COLORS[(names.index(name) if name in names else 0) % len(COLORS)]
+            poly = [(X(f[0]), Y(f[3])) for f in fc] + [(X(f[0]), Y(f[2])) for f in reversed(fc)]
+            if len(poly) >= 3:
+                od.polygon(poly, fill=(*c[:3], 46))
+        img.paste(Image.alpha_composite(img.convert("RGBA"), over).convert("RGB"))
+        d = ImageDraw.Draw(img)
+        for name, fc in forecast.items():
+            c = COLORS[(names.index(name) if name in names else 0) % len(COLORS)]
+            line = [(X(f[0]), Y(f[1])) for f in fc]
+            for j in range(len(line) - 1):           # dashed: every other segment
+                if j % 2 == 0:
+                    d.line([line[j], line[j + 1]], fill=c, width=max(1, (1 if compact else 2) * scale))
+            if line:
+                lab = t("예상")
+                d.text((min(line[-1][0] + 4 * scale, W - pad_r - d.textlength(lab, font=f_tick)),
+                        line[-1][1] - 16 * scale), lab, font=f_tick, fill=MUTED)
 
     for i, (name, s) in enumerate(series.items()):
         c = COLORS[i % len(COLORS)]
@@ -160,6 +186,27 @@ def watch_series(db, w: dict, days: int = 30) -> dict[str, list]:
         rows = db.history(w["id"], key + suffix, "best", days=days)
         if rows:
             out[label] = daily_min(rows)
+    return out
+
+
+def watch_forecast(w: dict, series: dict, curve: dict, is_peak, days: int = 14) -> dict:
+    """Fixed-date watches: a 2-week outlook per date pair, from how fares usually rise before departure."""
+    from . import detector
+    if w["mode"] == "flex":
+        return {}
+    out = {}
+    for p in w.get("date_pairs", []):
+        dep, ret = p[0], (p[1] if len(p) > 1 else "")
+        label = f"{dep[5:].replace('-', '/')}~{ret[5:].replace('-', '/')}" if ret else dep[5:].replace('-', '/')
+        s = series.get(label)
+        if not s or len(s) < 2 or s[-1][0] < dt.date.today() - dt.timedelta(days=2):
+            continue
+        try:
+            fc = detector.forecast(s, dep, curve, is_peak(dep, ret), days)
+        except Exception:  # noqa: BLE001
+            fc = []
+        if fc:
+            out[label] = fc
     return out
 
 
