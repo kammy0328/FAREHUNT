@@ -13,7 +13,7 @@ from . import airlines, alt_airports, places, baggage, chart, detector, feeds, l
 from .config import calendar_donor, SKY_FIXED_EVERY_H, NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
-from .sources.base import Offer, SourceError, passes_time_filter
+from .sources.base import hour_of, Offer, SourceError, passes_time_filter
 
 SOURCE_NAMES = {"google": "구글", "skyscanner": "스카이스캐너", "naver": "네이버"}
 FAULT_ID = "__fault__"
@@ -37,6 +37,13 @@ def dur_txt(m) -> str:
         return ""
     h, mm = divmod(int(m), 60)
     return f"{h}시간 {mm}분" if h and mm else (f"{h}시간" if h else f"{mm}분")
+
+
+def per_person(w) -> int:
+    """All sources are searched for ONE adult, so every price in the app is a per-person price
+    (Naver reports per person, Google/Skyscanner the party total - searching for 1 makes them equal).
+    The party check re-searches with the real head count (_search_adults) to see if seats hold."""
+    return int(w.get("_search_adults", 1))
 
 
 def day_txt(d: str) -> str:
@@ -91,7 +98,7 @@ class Sources:
 
     def google(self, w, dep, ret):
         return google.search(self.s.get("serpapi_key"), w["origin"], w["destination"], dep, ret,
-                             w["adults"], w["nonstop_only"], w.get("outbound_hours"),
+                             per_person(w), w["nonstop_only"], w.get("outbound_hours"),
                              w.get("return_hours"), self.s.get("currency"))
 
     def google_return(self, w, offer):
@@ -99,14 +106,14 @@ class Sources:
         if rh and int(rh[0]) > int(rh[1]):
             rh = [int(rh[0]), 23]
         return google.return_leg(self.s.get("serpapi_key"), w["origin"], w["destination"], offer.depart_date,
-                                 offer.return_date, offer.extra.get("departure_token"), w["adults"],
+                                 offer.return_date, offer.extra.get("departure_token"), per_person(w),
                                  w["nonstop_only"], w.get("outbound_hours"), rh,
                                  self.s.get("currency"))
 
     def skyscanner(self, w, dep, ret, max_results=None):
         max_results = max_results or w.get("_sky_max") or SKY_RESULTS_PER_SEARCH
         return skyscanner.search(self.s.get("apify_token"), self.s.get("apify_actor"), w["origin"],
-                                 w["destination"], dep, ret, w["adults"], w["nonstop_only"],
+                                 w["destination"], dep, ret, per_person(w), w["nonstop_only"],
                                  self.s.get("market"), self.s.get("currency"), max_results)
 
     def calendar(self, w, origin, dest, start, end, monitor_name, reset):
@@ -115,7 +122,7 @@ class Sources:
                                    monitor_name, reset)
 
     def naver(self, w, dep, ret):
-        return naver.search(w["origin"], w["destination"], dep, ret, w["adults"])
+        return naver.search(w["origin"], w["destination"], dep, ret, per_person(w))
 
     def sale_lines(self, url, keywords):
         return sales.fetch_sale_lines(url, keywords)
@@ -278,7 +285,7 @@ class Engine:
             if "base" in o.extra:
                 continue
             fee, known = baggage.bag_total(o.extra.get("leg_airlines", []), o.airline,
-                                           2 if o.return_date else legs, w["adults"], table)
+                                           2 if o.return_date else legs, 1, table)
             o.extra.update(base=o.price, bag=fee, bag_known=known)
             o.price += fee
 
@@ -321,6 +328,7 @@ class Engine:
             offers, insights, errors = self._collect_once(w, dep, ret)
             self._enrich(offers)
             self._apply_bags(w, offers)
+            self.mark_suspects(offers)
             return offers, insights, errors
         same_day = dict(w, return_hours=[int(rh[0]), 23])
         offers, insights, errors = self._collect_once(same_day, dep, ret)
@@ -337,11 +345,26 @@ class Engine:
             errors += [f"{e} (다음날 새벽편)" for e in e2]
         self._enrich(offers)
         self._apply_bags(w, offers)
+        self.mark_suspects(offers)
         return offers, insights, errors
+
+    BAIT_RATIO = 0.85
+
+    @classmethod
+    def mark_suspects(cls, offers: list[Offer]):
+        """A low-rated or not-freshly-updated seller far below everyone else often changes its price at
+        checkout. Such offers stay visible but are not used as the best price."""
+        trusted = [o.price for o in offers if not (o.extra.get("agent_low") or o.extra.get("agent_stale"))]
+        if not trusted:
+            return
+        ref = min(trusted)
+        for o in offers:
+            if (o.extra.get("agent_low") or o.extra.get("agent_stale")) and o.price < ref * cls.BAIT_RATIO:
+                o.extra["suspect"] = True
 
     @staticmethod
     def _best(offers: list[Offer]) -> Offer | None:
-        safe = [o for o in offers if not o.extra.get("self_transfer")] or offers
+        safe = [o for o in offers if not o.extra.get("self_transfer") and not o.extra.get("suspect")] or offers
         return min(safe, key=lambda o: o.price, default=None)
 
     @staticmethod
@@ -384,7 +407,8 @@ class Engine:
         lines = [
             f"{head} · {html.escape(w['name'])}",
             rule,
-            f"💰 <b>{fmt(best.price)}</b>  {kind} · 성인 {w['adults']}명",
+            f"💰 <b>{fmt(best.price)}</b>  {kind} · 1인"
+            + (f" (성인 {w['adults']}명 총 {fmt(best.price * int(w['adults']))})" if int(w["adults"]) > 1 else ""),
             *([f"{detector.GRADE_EMOJI[g['grade']]} <b>{g['label']}</b> · {g['reason']}",
                f"<code>{detector.grade_bar(g)}</code>"] if g and g["grade"] else []),
             bag_line(best.extra, w.get("include_bag")),
@@ -458,8 +482,17 @@ class Engine:
             buttons = [[("🛒 가는 편 예약", combo.get("out_url") or lk["스카이스캐너"]),
                         ("🛒 오는 편 예약", combo.get("back_url") or lk["스카이스캐너"])]]
 
-        self.db.add_alert(w["id"], key, verdict.tier, best.price, title, text, best.url)
+        legs0 = (best.extra.get("legs") or [{}])[0]
+        airline = (legs0.get("airline") or best.airline or "").split(",")[0].strip()
+        hour = hour_of(legs0.get("dep") or best.depart_time)
+        mute = self.muted(w, airline, hour) if verdict.tier == "deal" and not verdict.flag else None
+        aid = self.db.add_alert(w["id"], key, verdict.tier, best.price, title, text, best.url)
+        self.db.add_alert_meta(aid, w["id"], airline, hour, verdict.tier)
+        if mute:
+            self._log(w["id"], "ok", f"알림 생략 ({mute}, 👎 피드백 반영)")
+            return False
         self.on_event("alert", {"watch_id": w["id"], "tier": verdict.tier, "title": title, "url": best.url})
+        buttons = buttons + [[("👍 좋은 알림", f"cb:fb:1:{aid}"), ("👎 별로", f"cb:fb:0:{aid}")]]
         self._send(text, buttons=buttons)
         if verdict.flag == "error" and mega:
             self._urgent(text, buttons=buttons)
@@ -493,7 +526,7 @@ class Engine:
             best.extra["leg_airlines"] = [legs[0].get("airline", "").split(",")[0].strip(),
                                           back["airline"].split(",")[0].strip()]
             if w.get("include_bag") and "base" in best.extra:
-                fee, known = baggage.bag_total(best.extra["leg_airlines"], best.airline, 2, w["adults"],
+                fee, known = baggage.bag_total(best.extra["leg_airlines"], best.airline, 2, 1,
                                                self.s.get("bag_fees") or baggage.DEFAULT_BAG_FEES)
                 best.extra.update(bag=fee, bag_known=known)
                 best.price = best.extra["base"] + fee
@@ -524,7 +557,7 @@ class Engine:
             ins = insights if not w.get("include_bag") else None  # Google's price level is bag-less
             days_left = (dt.date.fromisoformat(dep) - today()).days
             expected = detector.expected_by_days_left(hist60, dep, days_left)
-            v = detector.evaluate(best.price, hist, allmin, w["deal_pct"], w["mega_pct"],
+            v = detector.evaluate(best.price, hist, allmin, self.deal_pct(w), w["mega_pct"],
                                   w.get("target_price") or 0, ins, expected=expected, days_left=days_left)
             an = detector.anomaly(best.price, hist, detector.daily_baseline(hist), allmin)
             detector.apply_anomaly(v, an)
@@ -545,6 +578,11 @@ class Engine:
             if v.tier == "mega":
                 self._confirm_mega(w, v, best, per, dep, ret)
                 detail["flag"] = v.flag
+            detail["gprior"] = self._google_prior(insights, best)
+            sus = [o for o in offers if o.extra.get("suspect")]
+            if sus:
+                cheap = min(sus, key=lambda o: o.price)
+                detail["suspect"] = {"price": cheap.price, "agent": cheap.agent, "rating": cheap.extra.get("agent_rating")}
             detail["grade"] = self._grade_now(w, key, best.price, detail)
             good = v.tier or (detail["grade"] and detail["grade"]["grade"] >= 4)
             if good and best.source != "naver_party":
@@ -588,14 +626,18 @@ class Engine:
         combos.sort()
         per_day_best = {}
         for total, d, r in combos:
-            per_day_best.setdefault(d, total)
-        window_med = statistics.median(per_day_best.values())
+            per_day_best.setdefault(d, (total, r))
         total, d, r = combos[0]
+        # trips touching a public holiday are always dearer: compare like with like
+        from . import holidays_kr_jp
+        is_hol = {dd: bool(holidays_kr_jp.near_trip(dd, rr, margin=0)) for dd, (_, rr) in per_day_best.items()}
+        same = [t for dd, (t, _) in per_day_best.items() if is_hol[dd] == is_hol.get(d, False)]
+        window_med = statistics.median(same if len(same) >= 5 else [t for t, _ in per_day_best.values()])
         key = self._key(w, "flex")
         # calendar fares are bag-less one-ways; trend tracking uses them as-is (same basis every day)
         hist = self.db.history(w["id"], key, "calendar")
         allmin = self.db.all_time_min(w["id"], key, "calendar")
-        v = detector.evaluate(total, hist, allmin, w["deal_pct"], w["mega_pct"],
+        v = detector.evaluate(total, hist, allmin, self.deal_pct(w), w["mega_pct"],
                               0, None, window_baseline=window_med)
         # one date far below the rest of the window (or a sudden fall) -> check it properly right away
         an = detector.anomaly(total, hist, window_med, allmin)
@@ -681,7 +723,7 @@ class Engine:
             best = Offer(source="skyscanner", price=total, depart_date=d, return_date=r,
                          url=rt_url, agent="편도 2장 조합 (왕복 검색 링크)")
             if w.get("include_bag"):
-                best.extra.update(base=total, bag=baggage.UNKNOWN_FEE * 2 * w["adults"], bag_known=False)
+                best.extra.update(base=total, bag=baggage.UNKNOWN_FEE * 2, bag_known=False)
                 best.price = total + best.extra["bag"]
             extra.append(f"가는 편 {hours_txt(w.get('outbound_hours'))} · 오는 편 {hours_txt(w.get('return_hours'))} 조건에 맞는 왕복은 못 찾았어요")
         if target and best.price <= target:
@@ -745,8 +787,8 @@ class Engine:
     def _party_check(self, w, best: Offer, dep, ret, force=False) -> dict | None:
         """Cheap seats often run out after one or two: re-check the same trip for the travelling party
         (Naver, free; its prices are per person) and see whether the per-person price still holds."""
-        n = int(w.get("party_size", 2) or 0)
-        if n <= int(w["adults"]) or not w.get("sources", {}).get("naver"):
+        n = max(int(w.get("party_size", 2) or 0), int(w["adults"]))
+        if n <= 1 or not w.get("sources", {}).get("naver"):
             return None
         ck = (w["id"], dep, ret or "", n)
         ts, cached = self._party_cache.get(ck, (0, None))
@@ -754,7 +796,7 @@ class Engine:
             return cached
         res = None
         try:
-            offers = self.src.naver(dict(w, adults=n), dep, ret or "")
+            offers = self.src.naver(dict(w, _search_adults=n), dep, ret or "")
             offers = [o for o in offers if passes_time_filter(o, w.get("outbound_hours"), w.get("return_hours"))]
             if w["nonstop_only"]:
                 offers = [o for o in offers if not o.stops]
@@ -772,11 +814,25 @@ class Engine:
         self._party_cache[ck] = (time.time(), res)
         return res
 
+    @staticmethod
+    def _google_prior(insights, best) -> dict | None:
+        """Google's own price history and usual range for these dates (bag-less, per person). Lets the
+        verdict work from the first check instead of waiting for three days of our own records."""
+        if not insights:
+            return None
+        bag = (best.extra.get("bag") or 0) if best else 0
+        hist = [{"price": float(p) + bag, "ts": float(t)} for t, p in (insights.get("price_history") or [])[-60:]
+                if p]
+        rng = insights.get("typical_price_range")
+        return {"history": hist, "typical": [rng[0] + bag, rng[1] + bag] if rng and len(rng) == 2 else None}
+
     def _grade_now(self, w, key, price, detail, before=None) -> dict | None:
         before = before or time.time()
         hist = self.db.history(w["id"], key, "best", before=before)
+        gp = detail.get("gprior") or {}
         g = detector.price_grade(price, hist, self.db.all_time_min(w["id"], key, "best", before=before),
-                                 detail.get("expected"), detail.get("flag"), detail.get("drop_prob"))
+                                 detail.get("expected"), detail.get("flag"), detail.get("drop_prob"),
+                                 gp.get("typical"), gp.get("history"))
         return {"grade": g["grade"], "label": g["label"]} if g else None
 
     def _value_pick(self, offers) -> dict | None:
@@ -869,6 +925,93 @@ class Engine:
                 self._log(w["id"], "warn", f"주변 날짜 캘린더: {e}")
                 return None, None
         return self.db.calendar(w["id"], "nout"), self.db.calendar(w["id"], "nback")
+
+    # ------------------------------------------------------------------ alert feedback
+    def mute_rules(self, w) -> list[dict]:
+        """From 👎 votes: an airline or a departure-time band the user keeps rejecting for this watch.
+        Only ordinary deal alerts are held back; record deals and error fares always come through."""
+        votes = self.db.votes(w["id"])
+        rules = []
+        for field, label in (("airline", "항공사"), ("hour", "출발 시간대")):
+            agg: dict = {}
+            for v in votes:
+                val = v[field]
+                if field == "hour":
+                    val = None if val is None else int(val) // 3 * 3
+                if val in (None, ""):
+                    continue
+                a = agg.setdefault(val, [0, 0])
+                a[0 if v["vote"] > 0 else 1] += 1
+            need = 2 if field == "airline" else 3
+            for val, (up, down) in agg.items():
+                if down >= need and down > up * 2:
+                    txt = val if field == "airline" else f"{val}~{val + 3}시 출발"
+                    rules.append({"field": field, "value": val, "label": f"{label} {txt}", "up": up, "down": down})
+        return rules
+
+    def muted(self, w, airline, hour) -> str | None:
+        for r in self.mute_rules(w):
+            if r["field"] == "airline" and airline and r["value"] == airline:
+                return r["label"]
+            if r["field"] == "hour" and hour is not None and r["value"] == int(hour) // 3 * 3:
+                return r["label"]
+        return None
+
+    def poll_feedback(self):
+        """Pick up 👍/👎 presses on alerts (Telegram callback buttons)."""
+        tok = self.s.get("telegram_token")
+        if not tok or not self.s.get("telegram_chat_id"):
+            return
+        off = self.s.get("tg_offset")
+        try:
+            ups = notify.telegram_updates(tok, off)
+        except Exception:  # noqa: BLE001
+            return
+        last = None
+        for u in ups:
+            last = u["update_id"]
+            cq = u.get("callback_query")
+            if not cq:
+                continue
+            parts = (cq.get("data") or "").split(":")
+            if len(parts) == 3 and parts[0] == "fb":
+                good = parts[1] == "1"
+                try:
+                    self.db.set_vote(int(parts[2]), 1 if good else -1)
+                except ValueError:
+                    continue
+                try:
+                    notify.telegram_answer(tok, cq["id"], "고마워요! 비슷한 알림을 계속 보낼게요" if good
+                                           else "반영했어요. 비슷한 알림은 줄일게요")
+                except Exception:  # noqa: BLE001
+                    pass
+        if last is not None:
+            self.s.set("tg_offset", last + 1)
+
+    def deal_pct(self, w) -> float:
+        """The watch's deal threshold, nudged once a day toward its target number of alerts a month:
+        too many alerts -> stricter, too few (after two weeks) -> looser. Record (역대급) rules are untouched."""
+        base = float(w["deal_pct"])
+        target = int(w.get("alerts_target", 4) or 0)
+        tune = dict(self.s.get("tune") or {})
+        cur = tune.get(w["id"], {"adj": 0.0, "ts": 0})
+        if not target:
+            return base
+        if time.time() - cur.get("ts", 0) > 20 * 3600:
+            n = self.db.count_alerts(w["id"], days=30, tiers=("deal", "mega"))
+            age = self.db.first_obs_ts(w["id"])
+            adj = float(cur.get("adj", 0))
+            if n > target * 1.5:
+                adj += 3
+            elif n < target * 0.5 and age and time.time() - age > 14 * 86400:
+                adj -= 2
+            adj = min(max(adj, -7.0), 15.0)
+            adj = min(adj, float(w["mega_pct"]) - 5 - base)        # stay below the record threshold
+            adj = max(adj, 8 - base)
+            cur = {"adj": adj, "ts": time.time()}
+            tune[w["id"]] = cur
+            self.s.set("tune", tune)
+        return base + float(cur.get("adj", 0))
 
     def effective_interval(self, w) -> float:
         """Check more often when departure is close or prices are moving, less when quiet and far off."""

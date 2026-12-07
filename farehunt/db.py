@@ -56,6 +56,10 @@ CREATE TABLE IF NOT EXISTS source_events (
     source TEXT, ts REAL NOT NULL, ok INTEGER, message TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_source_events ON source_events(source, ts);
+CREATE TABLE IF NOT EXISTS alert_meta (
+    alert_id INTEGER PRIMARY KEY, watch_id TEXT, airline TEXT, hour INTEGER, tier TEXT,
+    vote INTEGER, vote_ts REAL
+);
 """
 
 DAY = 86400
@@ -138,10 +142,39 @@ class DB:
 
     # ---------- alerts ----------
     def add_alert(self, watch_id, key, tier, price, title, message, url):
-        self._exec(
+        cur = self._exec(
             "INSERT INTO alerts(watch_id,key,tier,price,ts,title,message,url) VALUES (?,?,?,?,?,?,?,?)",
             (watch_id, key, tier, price, time.time(), title, message, url),
         )
+        return cur.lastrowid
+
+    # ---------- alert feedback (👍/👎 in Telegram) ----------
+    def add_alert_meta(self, alert_id, watch_id, airline, hour, tier):
+        self._exec("INSERT OR REPLACE INTO alert_meta(alert_id, watch_id, airline, hour, tier) VALUES (?,?,?,?,?)",
+                   (alert_id, watch_id, airline, hour, tier))
+
+    def set_vote(self, alert_id, vote):
+        self._exec("UPDATE alert_meta SET vote=?, vote_ts=? WHERE alert_id=?", (vote, time.time(), alert_id))
+
+    def votes(self, watch_id=None):
+        if watch_id:
+            return self._all("SELECT * FROM alert_meta WHERE vote IS NOT NULL AND watch_id=?", (watch_id,))
+        return self._all("SELECT * FROM alert_meta WHERE vote IS NOT NULL")
+
+    def clear_votes(self, watch_id, field, value):
+        if field not in ("airline", "hour"):
+            return
+        self._exec(f"UPDATE alert_meta SET vote=NULL WHERE watch_id=? AND {field}=?", (watch_id, value))
+
+    def count_alerts(self, watch_id, days=30, tiers=("deal", "mega")):
+        q = ",".join("?" * len(tiers))
+        r = self._all(f"SELECT COUNT(*) n FROM alerts WHERE watch_id=? AND ts>=? AND tier IN ({q})",
+                      (watch_id, time.time() - days * DAY, *tiers))
+        return r[0]["n"] if r else 0
+
+    def first_obs_ts(self, watch_id):
+        r = self._all("SELECT MIN(ts) t FROM observations WHERE watch_id=?", (watch_id,))
+        return r[0]["t"] if r else None
 
     def last_alert(self, watch_id, key):
         r = self._all("SELECT * FROM alerts WHERE watch_id=? AND key=? ORDER BY ts DESC LIMIT 1", (watch_id, key))

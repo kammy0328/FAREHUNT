@@ -391,6 +391,15 @@ class WatchEditor(ctk.CTkToplevel):
         self.v_alt = ctk.BooleanVar(value=w.get("alt_airports", True))
         ctk.CTkCheckBox(s, text="대체 공항도 비교 (예: 청주, 고베 · 네이버로 하루 한 번, 이동비 포함)", variable=self.v_alt,
                         font=font(12), fg_color=ACCENT, hover_color=ACCENT_HI).pack(anchor="w", pady=(8, 0))
+        tf_ = ctk.CTkFrame(s, fg_color="transparent")
+        tf_.pack(fill="x", pady=(8, 0))
+        label(tf_, "알림 횟수 목표", 12).pack(side="left")
+        self.o_target = ctk.CTkOptionMenu(tf_, values=["끔", "월 2회", "월 4회", "월 8회"], width=100, font=font(12),
+                                          fg_color=CARD_HI, button_color=CARD_HI, button_hover_color=LINE)
+        tg_ = int(w.get("alerts_target", 4) or 0)
+        self.o_target.set(f"월 {tg_}회" if tg_ else "끔")
+        self.o_target.pack(side="left", padx=(10, 8))
+        label(tf_, "알림이 너무 많거나 적으면 특가 기준 %를 하루 한 번 자동으로 조정해요", 11, FAINT).pack(side="left")
         pf = ctk.CTkFrame(s, fg_color="transparent")
         pf.pack(fill="x", pady=(8, 0))
         label(pf, "동행 인원 확인", 12).pack(side="left")
@@ -559,6 +568,8 @@ class WatchEditor(ctk.CTkToplevel):
         w["adaptive"] = self.v_adapt.get()
         w["nearby_days"] = 2 if self.v_near.get() else 0
         w["alt_airports"] = self.v_alt.get()
+        tv = self.o_target.get()
+        w["alerts_target"] = 0 if tv == "끔" else int(tv.split()[1].rstrip("회"))
         pv = self.o_party.get()
         w["party_size"] = 0 if pv == "끔" else int(pv.rstrip("명"))
         w["name"] = self.e_name.get().strip() or self._auto_name(w["origin"], w["destination"], w["mode"])
@@ -918,8 +929,10 @@ class CardCanvas:
         from . import detector
         db = self.app.db
         hist = [h for h in db.history(self.w["id"], r["key"], r["source"]) if h["ts"] < r["ts"] - 1]
+        gp = d.get("gprior") or {}
         return detector.price_grade(r["price"], hist, db.all_time_min(self.w["id"], r["key"], r["source"], before=r["ts"] - 1),
-                                    d.get("expected"), d.get("flag"), d.get("drop_prob"))
+                                    d.get("expected"), d.get("flag"), d.get("drop_prob"), gp.get("typical"),
+                                    gp.get("history"))
 
     def verdict(self, x, y, g, maxw=None):
         """Big pill: 무조건 사세요 / 싸요 / 평범 / 조금 비싸요 / 비싸요, plus the reason."""
@@ -1018,6 +1031,7 @@ class CardCanvas:
             y = self.best_hint(x, y, maxw, d)
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=url: webbrowser.open(u), True)
         n_more = sum(bool(v) for v in (d.get("signal"), d.get("drop_prob"), d.get("weekday"), d.get("alt"), d.get("party"),
+                                       d.get("suspect"),
                                        d.get("value_pick"), d.get("nearby"), hol))
         lx = x + bw + px(18)
         if n_more:
@@ -1191,6 +1205,9 @@ class CardCanvas:
         cond = [f"{city_name(w['origin'])} → {city_name(w['destination'])}",
                 "상시 감시" if w["mode"] == "flex" else "날짜 지정", self._interval_txt(),
                 "수하물 포함" if w.get("include_bag") else "수하물 제외"]
+        adj = float(((self.app.s.get("tune") or {}).get(w["id"]) or {}).get("adj", 0))
+        if adj and int(w.get("alerts_target", 4) or 0):
+            cond.append(f"특가 기준 {float(w['deal_pct']) + adj:g}% (자동)")
         _, _, h = self.text(x, y, "  ·  ".join(cond), 9, FAINT, width=W - 2 * pad)
         y += h + px(14)
         self.hline(x, W - pad, y)
@@ -1337,6 +1354,11 @@ class CardCanvas:
             y += h_ + px(8)
         if d.get("party"):
             y = self.party_line(x, y, maxw, d["party"])
+        if d.get("suspect"):
+            sp = d["suspect"]
+            rt_ = f"평점 {sp['rating']:.1f} · " if sp.get("rating") else ""
+            y = self.info_line(x, y, maxw, "제외한 가격",
+                               f"{sp.get('agent', '')} {sp['price']:,.0f}원 ({rt_}예약할 때 가격이 바뀌는 경우가 많아 최저가에서 뺐어요)")
         dp = d.get("drop_prob")
         if dp:
             y = self.info_line(x, y, maxw, "추가 하락", f"{dp['text']}  ({dp['basis']})")
@@ -2294,6 +2316,22 @@ class StatusPage(ctk.CTkFrame):
         T(box, (f"채점 대기 {sc['pending']}건 · " if sc["pending"] else "") +
           "판정 뒤 7일이 지나야 채점돼요" + ("" if any_ else ". 기록이 쌓이면 판정을 얼마나 믿어도 되는지 보여줘요"),
           9, MUTED, bg=CARD).pack(anchor="w", padx=px(16), pady=px((10, 12)))
+
+        box = self._section("알림 피드백 (텔레그램 좋아요·별로)")
+        any_rule = False
+        for w in app.s.watches():
+            for rule in app.engine.mute_rules(w):
+                any_rule = True
+                r = tk.Frame(box, bg=CARD)
+                r.pack(fill="x", padx=px(16), pady=px(6))
+                T(r, f"{w['name']} · {rule['label']}", 10, TEXT, True, bg=CARD).pack(side="left")
+                T(r, f"   별로 {rule['down']} · 좋아요 {rule['up']} → 일반 특가 알림 생략 중", 9, MUTED, bg=CARD).pack(side="left")
+                Link(r, "해제", lambda w=w, rule=rule: (app.db.clear_votes(w["id"], rule["field"], rule["value"]),
+                                                       self.refresh()), ACCENT, ACCENT_HI, 9, True).pack(side="right")
+        if not any_rule:
+            T(box, "아직 생략 중인 알림 유형이 없어요. 텔레그램 알림의 '별로'를 같은 항공사에 2번 이상, 같은 출발 시간대에 3번 이상 누르면 "
+                   "그 유형의 일반 특가 알림을 줄여요. 역대급·오류 운임은 항상 알려요.",
+              9, MUTED, bg=CARD, wraplength=px(720)).pack(anchor="w", padx=px(16), pady=px(12))
 
         box = self._section("감시 일정")
         for w in app.s.watches():

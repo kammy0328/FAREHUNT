@@ -105,6 +105,10 @@ class Scheduler(threading.Thread):
                     if self.s.get("sale_pages") and self.due(self.db.last_run(SALES_ID),
                                                              float(self.s.get("sale_interval_hours", 3))):
                         self._run(SALES_ID)
+                try:
+                    self.engine.poll_feedback()
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception as e:  # never let the loop die
                 self.db.log(None, "error", f"스케줄러 오류: {e}")
             self._stop.wait(self.tick)

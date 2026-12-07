@@ -15,7 +15,8 @@ def telegram_send(token: str, chat_id: str, text_html: str, url: str | None = No
         return
     payload = {"chat_id": chat_id, "text": text_html, "parse_mode": "HTML",
                "disable_web_page_preview": True}
-    rows = [[{"text": t, "url": u} for t, u in row if u] for row in (buttons or [])]
+    rows = [[({"text": t, "callback_data": u[3:]} if u.startswith("cb:") else {"text": t, "url": u})
+             for t, u in row if u] for row in (buttons or [])]
     rows = [r for r in rows if r]
     if not rows and url:
         rows = [[{"text": button, "url": url}]]
@@ -27,7 +28,7 @@ def telegram_send(token: str, chat_id: str, text_html: str, url: str | None = No
         # retry without the button (some redirect URLs are rejected by Telegram)
         if rows:
             payload.pop("reply_markup", None)
-            payload["text"] = text_html + "\n\n" + "\n".join(html.escape(b["url"]) for r in rows for b in r[:1])
+            payload["text"] = text_html + "\n\n" + "\n".join(html.escape(b["url"]) for r in rows for b in r[:1] if "url" in b)
             r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=20)
             data = r.json()
         if not data.get("ok"):
@@ -92,3 +93,15 @@ def alarm(seconds: int = 15) -> None:
             time.sleep(1.2)
     except Exception:  # noqa: BLE001
         pass
+
+
+def telegram_updates(token: str, offset: int | None = None) -> list:
+    r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates",
+                     params={"offset": offset, "timeout": 0, "allowed_updates": '["callback_query"]'}, timeout=15)
+    data = r.json()
+    return data.get("result", []) if data.get("ok") else []
+
+
+def telegram_answer(token: str, callback_id: str, text: str) -> None:
+    requests.post(f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+                  json={"callback_query_id": callback_id, "text": text}, timeout=15)

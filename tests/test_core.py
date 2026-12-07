@@ -755,7 +755,7 @@ def test_scorecard_and_party(env):
     ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
     w = new_watch(mode="fixed", date_pairs=[[dep, ret]], include_bag=False, sources={"naver": True}, party_size=2)
     best = Offer("google", 250000, dep, ret)
-    fake.naver = lambda w_, d, r: [Offer("naver", 250000 if w_["adults"] == 1 else 280000, d, r, url="n")]
+    fake.naver = lambda w_, d, r: [Offer("naver", 250000 if w_.get("_search_adults", 1) == 1 else 280000, d, r, url="n")]
     pt = eng._party_check(w, best, dep, ret)
     assert pt["n"] == 2 and pt["diff"] == 30000
     assert eng._party_check(dict(w, party_size=0), best, dep, ret) is None
@@ -784,3 +784,37 @@ def test_feeds_and_patrol(env):
     fake.naver = lambda w_, d, r: [Offer("naver", 240000, d, r, url="n")]
     eng.patrol()
     assert eng.pop_patrol_hits() == [fw["id"]]
+
+
+def test_cold_start_bait_holiday_tune_feedback(env):
+    s, db, fake, eng, sent, opened = env
+    now = time.time()
+    # cold start: no own history, Google's history says ~300k -> 240k is cheap right away
+    prior = [{"price": 300000 + (i % 3) * 5000, "ts": now - (30 - i) * DAY} for i in range(30)]
+    g = detector.price_grade(240000, [], None, prior=prior)
+    assert g["grade"] >= 4 and "구글" in g["reason"]
+    assert detector.price_grade(240000, [])["grade"] == 0
+    # bait: low-rated seller 30% under everyone else is not the best price
+    from farehunt.engine import Engine
+    a = Offer("skyscanner", 200000, "d", "r", agent="싼곳", extra={"agent_low": True})
+    b = Offer("naver", 300000, "d", "r")
+    Engine.mark_suspects([a, b])
+    assert a.extra.get("suspect") and Engine._best([a, b]) is b
+    c = Offer("skyscanner", 290000, "d", "r", extra={"agent_low": True})
+    Engine.mark_suspects([c, b])
+    assert not c.extra.get("suspect")                       # only 3% cheaper: fine
+    # auto-tuned threshold: many alerts -> stricter
+    w = new_watch(deal_pct=15, mega_pct=40, alerts_target=2)
+    for i in range(6):
+        db.add_alert(w["id"], f"k{i}", "deal", 1, "t", "m", "u")
+    assert eng.deal_pct(w) == 18
+    assert eng.deal_pct(dict(w, alerts_target=0)) == 15
+    # feedback: two 👎 on the same airline mute ordinary deal alerts for it
+    for i in range(2):
+        aid = db.add_alert(w["id"], f"f{i}", "deal", 1, "t", "m", "u")
+        db.add_alert_meta(aid, w["id"], "피치항공", 10, "deal")
+        db.set_vote(aid, -1)
+    assert eng.muted(w, "피치항공", 15) and not eng.muted(w, "대한항공", 15)
+    rule = eng.mute_rules(w)[0]
+    db.clear_votes(w["id"], rule["field"], rule["value"])
+    assert not eng.muted(w, "피치항공", 15)

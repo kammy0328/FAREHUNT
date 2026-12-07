@@ -286,11 +286,16 @@ GRADES = {
 
 def price_grade(price: float, history: list[dict], all_time_min: float | None = None,
                 expected: float | None = None, flag: str | None = None, drop_prob: dict | None = None,
-                typical: list | None = None) -> dict | None:
+                typical: list | None = None, prior: list[dict] | None = None) -> dict | None:
     """Turn everything we know into one verdict + a position on a cheap..expensive scale.
-    history: {'price','ts'} rows of the same date pair / window (about 30 days)."""
-    prices = [h["price"] for h in history] + [price]
+    history: {'price','ts'} rows of the same date pair / window (about 30 days).
+    prior: Google's price history for the same dates, used while our own record is short."""
     days = len({int(h["ts"] // 86400) for h in history})
+    from_google = False
+    if days < 3 and prior and len(prior) >= 5:
+        history = list(prior) + list(history)
+        from_google = True
+    prices = [h["price"] for h in history] + [price]
     ref = expected or daily_baseline(history, min_days=3)
     lo_hist = min(prices)
     hi_hist = max(prices)
@@ -325,6 +330,8 @@ def price_grade(price: float, history: list[dict], all_time_min: float | None = 
         reason = "평소 수준"
     if near_low and len(history) >= 3:
         reason += " · 기록상 최저"
+    if from_google:
+        reason += " (구글 가격 기록 기준)"
     if g <= 2 and p is not None and p >= 30:
         reason += f" · 더 내려갈 확률 {p}%"
     return {"grade": g, "label": label, "level": level, "pct": pct, "pos": _grade_pos(pct, g),

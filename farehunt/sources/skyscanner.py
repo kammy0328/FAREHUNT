@@ -142,6 +142,7 @@ def parse_flights(items, depart, ret) -> list[Offer]:
                 "agent_reviews": (chosen or {}).get("reviewCount"),
                 "agent_is_airline": bool((chosen or {}).get("isAirline") or it.get("cheapestAgentIsAirline")),
                 "agent_low": rating is not None and rating < LOW_RATING,
+                "agent_stale": (chosen or {}).get("updateStatus") not in (None, "", "current"),
                 "cheapest_price": (cheapest or {}).get("price"),
                 "self_transfer": bool(it.get("isSelfTransfer")) and not it.get("isProtectedSelfTransfer"),
                 "refundable": it.get("refundable"),
