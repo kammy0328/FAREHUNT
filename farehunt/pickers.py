@@ -7,6 +7,8 @@ import sys
 
 import customtkinter as ctk
 
+from . import popup
+
 from . import places
 
 BG = "#0b0c0f"
@@ -182,8 +184,7 @@ class DateRangePicker(ctk.CTkToplevel):
     def __init__(self, master, on_done, start: dt.date | None = None, end: dt.date | None = None):
         super().__init__(master)
         self.title("날짜 선택")
-        from . import anim
-        anim.fade_in(self, 160)
+        self.attributes("-alpha", 0.0)
         self.configure(fg_color=BG)
         self.resizable(False, False)
         self.transient(master)
@@ -214,8 +215,9 @@ class DateRangePicker(ctk.CTkToplevel):
         ctk.CTkButton(foot, text="추가", width=80, height=34, fg_color=ACCENT, hover_color=ACCENT_HI,
                       font=font(12, "bold"), command=self._done).pack(side="right")
         ctk.CTkButton(foot, text="취소", width=70, height=34, fg_color=CARD_HI, hover_color=LINE,
-                      font=font(12, "bold"), command=self.destroy).pack(side="right", padx=8)
+                      font=font(12, "bold"), command=lambda: popup.close_popup(self)).pack(side="right", padx=8)
         self._render()
+        popup.open_popup(self, master)
 
     def _shift(self, n):
         y, m = self.month.year, self.month.month + n
@@ -285,4 +287,4 @@ class DateRangePicker(ctk.CTkToplevel):
             self.l_hint.configure(text="귀국일도 골라주세요 (편도면 '편도' 체크)", text_color=ACCENT)
             return
         self.on_done(self.start.isoformat(), self.end.isoformat() if self.end else "")
-        self.destroy()
+        popup.close_popup(self)

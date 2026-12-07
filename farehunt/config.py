@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.13.3"
+VERSION = "1.13.4"
 
 
 def app_dir() -> Path:

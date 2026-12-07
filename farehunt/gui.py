@@ -20,7 +20,7 @@ from .config import APP_NAME, DB_PATH, backup_before_upgrade, SERPAPI_FREE, VERS
 from .db import DB
 from .engine import Engine, fmt
 from .links import all_links
-from . import airlines, anim, fx, holidays_kr_jp, i18n, links, places, updater
+from . import airlines, anim, fx, holidays_kr_jp, i18n, links, places, popup, updater
 from .pickers import DateRangePicker, PlacePicker
 from .scheduler import SALES_ID, Scheduler
 from .sources import google as google_src
@@ -209,7 +209,7 @@ class WatchEditor(ctk.CTkToplevel):
         super().__init__(app)
         self.app, self.w = app, dict(watch)
         self.title("감시 편집" if any(x["id"] == watch["id"] for x in app.s.watches()) else "감시 추가")
-        anim.fade_in(self)
+        self.attributes("-alpha", 0.0)
         self.geometry("680x860")
         self.minsize(640, 600)
         self.configure(fg_color=BG)
@@ -425,13 +425,14 @@ class WatchEditor(ctk.CTkToplevel):
         self.l_err = label(bar, "", 12, BAD)
         self.l_err.pack(side="left")
         Btn(bar, "저장", self._save, "primary").pack(side="right")
-        Btn(bar, "취소", self.destroy).pack(side="right", padx=8)
+        Btn(bar, "취소", lambda: popup.close_popup(self)).pack(side="right", padx=8)
 
         self._render_pairs()
         self._days_changed()
         self._pct_changed()
         self._toggle_mode()
         self.bind("<Button-1>", self._click_outside, add="+")
+        popup.open_popup(self, app)
 
     # ------------------------------------------------------------------ helpers
     def _menu(self, parent, values, current, width):
@@ -622,7 +623,37 @@ class WatchEditor(ctk.CTkToplevel):
             self.app.db.clear_calendar(w["id"])
         self.app.s.upsert_watch(w)
         self.app.refresh_all()
-        self.destroy()
+        popup.close_popup(self)
+
+
+class ConfirmDialog(ctk.CTkToplevel):
+    """Small app-styled yes/no dialog."""
+
+    def __init__(self, app, title, message, detail, ok_text, on_ok, danger=False):
+        super().__init__(app, fg_color=BG)
+        self.attributes("-alpha", 0.0)
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(app)
+        box = tk.Frame(self, bg=BG)
+        box.pack(padx=px(26), pady=px((22, 18)))
+        T(box, message, 13, TEXT, True, bg=BG, wraplength=px(380)).pack(anchor="w")
+        if detail:
+            T(box, detail, 10, MUTED, bg=BG, wraplength=px(380)).pack(anchor="w", pady=px((6, 0)))
+        bar = tk.Frame(box, bg=BG)
+        bar.pack(fill="x", pady=px((20, 0)))
+
+        def ok():
+            popup.close_popup(self, then=on_ok)
+        ctk.CTkButton(bar, text=ok_text, width=90, height=34, corner_radius=8, font=font(12, "bold"),
+                      fg_color="#dc2626" if danger else ACCENT, hover_color="#b91c1c" if danger else ACCENT_HI,
+                      command=ok).pack(side="right")
+        ctk.CTkButton(bar, text="취소", width=80, height=34, corner_radius=8, font=font(12, "bold"),
+                      fg_color=CARD_HI, hover_color=LINE, text_color=TEXT,
+                      command=lambda: popup.close_popup(self)).pack(side="right", padx=8)
+        self.bind("<Return>", lambda _e: ok())
+        popup.open_popup(self, app)
+        self.after(60, self.grab_set)
 
 
 class ChartWindow(ctk.CTkToplevel):
@@ -631,7 +662,7 @@ class ChartWindow(ctk.CTkToplevel):
         from PIL import Image
         from . import chart
         self.title(f"가격 추이 · {w['name']}")
-        anim.fade_in(self)
+        self.attributes("-alpha", 0.0)
         self.configure(fg_color=BG)
         self.transient(app)
         img = chart.render(chart.watch_series(app.db, w), w["name"], chart.subtitle(w), scale=max(2, round(UI["s"] * 2)),
@@ -645,6 +676,7 @@ class ChartWindow(ctk.CTkToplevel):
             txt = "최근 사이트별 최저가  " + "  ·  ".join(
                 f"{names[r['source']]} {fmt(r['price'])}" for r in sorted({r['source']: r for r in reversed(rows)}.values(), key=lambda r: r['price']))
             label(self, txt, 12, MUTED).pack(anchor="w", padx=18, pady=(0, 14))
+        popup.open_popup(self, app)
 
 
 # ====================================================================== pages
@@ -1791,10 +1823,11 @@ class WatchesPage(ctk.CTkFrame):
         self.start_busy()
 
     def _delete(self, w):
-        d = ctk.CTkInputDialog(text=f"'{w['name']}' 감시를 삭제할까요?\n삭제하려면 '삭제'라고 입력하세요.", title="삭제 확인")
-        if (d.get_input() or "").strip() in ("삭제", "削除"):
+        def do():
             self.app.s.delete_watch(w["id"])
             self.refresh()
+        ConfirmDialog(self.app, "감시 삭제", f"'{w['name']}' 감시를 삭제할까요?",
+                      "가격 기록은 남지만 이 감시는 목록에서 사라져요.", "삭제", do, danger=True)
 
 
 class SalesPage(ctk.CTkFrame):
@@ -2201,6 +2234,7 @@ class PriceCalendar(ctk.CTkToplevel):
 
     def __init__(self, app, w):
         super().__init__(app, fg_color=BG)
+        self.attributes("-alpha", 0.0)          # stay invisible until placed and faded in
         from . import detector
         self.app, self.w = app, w
         self.title(f"가격 달력 · {w['name']}")
@@ -2247,7 +2281,7 @@ class PriceCalendar(ctk.CTkToplevel):
         T(leg, "●", 9, "#60a5fa", bg=BG).pack(side="left")
         T(leg, " 일본 공휴일   ·   편도 2장 최저가 합계, 수하물 제외", 9, FAINT, bg=BG).pack(side="left")
         self._draw()
-        anim.fade_in(self, 160)
+        popup.open_popup(self, app)
 
     def _go(self, step):
         m = self.month.month - 1 + step
