@@ -1074,5 +1074,6 @@ def test_mega_opens_seller_booking_page(env, monkeypatch):
                                          "post": "u=abc&x=1"}
     eng.check_watch(w)
     assert opened and opened[0].startswith("file:///") and opened[0].endswith("farehunt_booking.html")
-    page = open("/" + opened[0][len("file:///"):], encoding="utf-8").read()
+    rest = opened[0][len("file:///"):]
+    page = open(rest if ":" in rest[:3] else "/" + rest, encoding="utf-8").read()
     assert 'name="u" value="abc"' in page and "clk/f" in page
