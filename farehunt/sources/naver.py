@@ -207,6 +207,23 @@ def search(origin, dest, depart, ret="", adults=1, wait=60):
             _POOL["last"] = time.time()
 
 
+def _forget(driver):
+    """Drop cookies and site storage (local/session storage, IndexedDB, service workers) so no search
+    is influenced by the ones before it. The browser profile is already a throwaway temp profile,
+    never the user's own Edge/Chrome; the HTTP cache is kept because it only holds page scripts."""
+    try:
+        driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+        for origin in ("https://flight.naver.com", "https://m-flight.naver.com", "https://www.naver.com"):
+            driver.execute_cdp_cmd("Storage.clearDataForOrigin",
+                                   {"origin": origin, "storageTypes": "cookies,local_storage,session_storage,"
+                                    "indexeddb,websql,service_workers,cache_storage"})
+    except Exception:  # noqa: BLE001
+        try:
+            driver.delete_all_cookies()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _search(origin, dest, depart, ret, adults, wait):
     from selenium.webdriver.common.by import By
 
@@ -214,6 +231,7 @@ def _search(origin, dest, depart, ret, adults, wait):
     driver = _get_driver()
     if True:
         driver.get("about:blank")           # never read the previous search's page
+        _forget(driver)                     # every search starts as a brand-new visitor
         driver.get(url)
         # Cheap stability check: watch the page text length inside the browser (an int, not the whole
         # page) and only pull and parse the full text once it has stopped changing.
