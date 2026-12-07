@@ -88,8 +88,11 @@ jobs:
 
       - name: Installer smoke test (silent install, run, uninstall)
         shell: pwsh
+        timeout-minutes: 10
         run: |
-          $p = Start-Process dist\FAREHUNT_Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$env:RUNNER_TEMP\fh" -Wait -PassThru
+          # WaitForExit (not -Wait): -Wait would also wait for FAREHUNT, which Setup starts at the end
+          $p = Start-Process dist\FAREHUNT_Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$env:RUNNER_TEMP\fh" -PassThru
+          if (-not $p.WaitForExit(300000)) { throw "setup timed out" }
           if ($p.ExitCode -ne 0) { throw "setup failed: $($p.ExitCode)" }
           Start-Sleep 3
           Get-Process FAREHUNT -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -97,7 +100,8 @@ jobs:
           $p = Start-Process "$env:RUNNER_TEMP\fh\FAREHUNT.exe" -ArgumentList "--selftest" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installed selftest failed: $($p.ExitCode)" }
           if (-not (Test-Path "$env:RUNNER_TEMP\fh\unins000.exe")) { throw "no uninstaller" }
-          $p = Start-Process "$env:RUNNER_TEMP\fh\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait -PassThru
+          $p = Start-Process "$env:RUNNER_TEMP\fh\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -PassThru
+          if (-not $p.WaitForExit(300000)) { throw "uninstall timed out" }
           if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
 
       - name: Release
