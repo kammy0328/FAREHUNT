@@ -1234,7 +1234,9 @@ class CardCanvas:
             o_, b_ = d.get("out") or {}, d.get("back") or {}
             oe, be = o_.get("extra") or {}, b_.get("extra") or {}
             _, cw, ch = self.text(x, y, "편도 2장 조합", 9, FAINT, True)
-            self.text(x + cw, y, f"   네이버 최저  ·  가는 편·오는 편 따로 예약  ·  {ago(combo['ts'])}", 9, FAINT)
+            src_names = {"naver": "네이버", "google": "구글", "skyscanner": "스카이스캐너"}
+            via = " + ".join(dict.fromkeys(src_names.get(k, k) for k in (d.get("sources") or ["naver"])))
+            self.text(x + cw, y, f"   {via} 최저  ·  가는 편·오는 편 따로 예약  ·  {ago(combo['ts'])}", 9, FAINT)
             y += ch + px(4)
             g = self.grade_for(combo, d)
             y = self.verdict(x, y + px(4), g, maxw)
@@ -1352,16 +1354,26 @@ class CardCanvas:
                 blocks.append(lambda yy: yy + self.text(x, yy, "아직 확인 전이에요. '지금 확인'을 누르면 바로 조회해요.", 10, MUTED)[2] + px(6))
         else:
             latest = page._latest(w, "best")
+            combos = page._latest(w, "combo")
             for p_ in w.get("date_pairs", []):
                 dep, ret = p_[0], (p_[1] if len(p_) > 1 else "")
                 key = f"{dep}|{ret}" + ("|bag" if w.get("include_bag") else "")
                 r = latest.get(key)
+                c = combos.get(key) if ret else None
+                if c and r and c["ts"] < r["ts"] - 3600:
+                    c = None                       # stale (that run's one-way check failed)
                 lk = all_links(w["origin"], w["destination"], dep, ret, w["adults"])
+                pair = []
                 if r:
-                    blocks.append(lambda yy, r=r, lk=lk: self.offer(x, yy, left_w, r, page._detail(r),
-                                                                     "왕복 최저가" if r["ret"] else "편도 최저가", lk))
-                else:
-                    blocks.append(lambda yy, dep=dep, ret=ret: yy + self.text(x, yy, f"{date_txt(dep, ret)}   아직 확인 전", 10, FAINT)[2] + px(6))
+                    pair.append(lambda yy, r=r, lk=lk: self.offer(x, yy, left_w, r, page._detail(r),
+                                                                   "왕복 최저가" if r["ret"] else "편도 최저가", lk))
+                if c:
+                    pair.append(lambda yy, c=c, r=r, lk=lk: self.combo(x, yy, left_w, None, c, r, lk))
+                    if r and c["price"] < r["price"]:
+                        pair.reverse()
+                if not pair:
+                    pair.append(lambda yy, dep=dep, ret=ret: yy + self.text(x, yy, f"{date_txt(dep, ret)}   아직 확인 전", 10, FAINT)[2] + px(6))
+                blocks += pair
         for i, blk in enumerate(blocks):
             if i:
                 y += px(10)

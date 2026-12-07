@@ -600,8 +600,14 @@ class Engine:
             for src, o in per.items():
                 self.db.add_obs(w["id"], key, src, o.price, o.depart_date, o.return_date, o.url)
             best = self._best(offers)
+            # round trips: also price two separate one-way tickets with the same conditions
+            oc = self._one_way_combo(w, dep, ret, hot=time.time() < self.hot_until.get(w["id"], 0)) if ret else None
+            if oc:
+                self.db.add_obs(w["id"], key, "combo", oc["price"], dep, oc["ret"], oc["out_url"], oc)
+                self._step(w, f"{dep[5:]}~{ret[5:]}: 편도 2장 {fmt(oc['price'])}")
             if not best:
-                summaries.append(f"{dep}~{ret or '편도'}: 조건에 맞는 항공편 없음")
+                summaries.append(f"{dep}~{ret or '편도'}: 조건에 맞는 {'왕복' if oc else '항공편'} 없음"
+                                 + (f" · 편도 2장 {fmt(oc['price'])}" if oc else ""))
                 continue
             hist = self.db.history(w["id"], key, "best")
             hist60 = self.db.history(w["id"], key, "best", days=60)
@@ -645,10 +651,14 @@ class Engine:
             if good and best.source != "naver_party":
                 detail["party"] = self._party_check(w, best, dep, ret, force=bool(v.tier))
             self.db.add_obs(w["id"], key, "best", best.price, best.depart_date, best.return_date, best.url, detail)
-            fired = self._fire(w, key, v, best, per, extras=detail) if v.tier else False
+            extra_l = []
+            if oc and oc["price"] < best.price:
+                extra_l.append(f"🧩 편도 2장으로 따로 사면 {fmt(oc['price'])} (왕복보다 {best.price - oc['price']:,.0f}원 저렴)")
+            fired = self._fire(w, key, v, best, per, extra_l or None, extras=detail) if v.tier else False
             tag = f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]" if v.tier else ""
             nd = f" (귀국 {best.return_date[5:]} {best.return_time[11:16]}, 다음날 새벽)" if best.extra.get('next_day_return') else ""
-            summaries.append(f"{dep}~{ret or '편도'}: {fmt(best.price)} ({SOURCE_NAMES.get(best.source, best.source)}){nd}{tag}")
+            summaries.append(f"{dep}~{ret or '편도'}: {fmt(best.price)} ({SOURCE_NAMES.get(best.source, best.source)}){nd}{tag}"
+                             + (f" · 편도 2장 {fmt(oc['price'])}" if oc else ""))
         return " | ".join(summaries)
 
     def _check_flex(self, w) -> str:
@@ -1222,7 +1232,7 @@ class Engine:
         srcs = sum(bool(w.get("sources", {}).get(k)) for k in ("google", "skyscanner", "naver"))
         if w["mode"] == "fixed":
             pairs = [p for p in w.get("date_pairs", []) if p and p[0] > today().isoformat()]
-            total = max(1, len(pairs) * (srcs + 1) + 2)
+            total = max(1, len(pairs) * (srcs + 1) + 2 + sum(2 for p in pairs if len(p) > 1 and p[1]))
         else:
             total = 6 + srcs
         self._prog[w["id"]] = {"done": 0, "total": total}

@@ -486,7 +486,7 @@ def test_next_day_search_uses_naver_when_on(env):
     w = new_watch(mode="fixed", alt_airports=False, date_pairs=[[dep, ret]], return_hours=[17, 1],
                   sources={"google": False, "skyscanner": True, "naver": True})
     eng.check_watch(w)
-    assert nav == [ret, nxt] and [c for c in fake.calls if c[0] == "sky"] == [("sky", dep, ret)]
+    assert [x for x in nav if x] == [ret, nxt] and [c for c in fake.calls if c[0] == "sky"] == [("sky", dep, ret)]
 
 
 def test_flight_numbers_and_pitch():
@@ -954,3 +954,22 @@ def test_update_picks_installer_only_when_installed(monkeypatch):
     monkeypatch.setattr(updater, "installed", lambda: True)
     i = updater.latest()
     assert i["url"] == "u/setup" and i["setup"]
+
+
+def test_fixed_mode_one_way_combo(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(name="kix", mode="fixed", date_pairs=[[dep, ret]], include_bag=False,
+                  sources={"google": False, "skyscanner": False, "naver": True})
+
+    def naver(ww, d, r):
+        if r:
+            return [Offer("naver", 300000, d, r, url="https://rt")]
+        return [Offer("naver", 120000 if d == dep else 110000, d, "", url=f"https://ow/{d}",
+                      depart_time=f"{d}T12:00:00" if d == dep else f"{d}T18:00:00")]
+    monkeypatch.setattr(fake, "naver", naver)
+    msg = eng.check_watch(w)
+    assert "편도 2장" in msg
+    rows = [r for r in db.latest(w["id"], 50) if r["source"] == "combo"]
+    assert rows and rows[0]["price"] == 230000 and rows[0]["key"] == f"{dep}|{ret}"
