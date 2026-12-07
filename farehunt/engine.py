@@ -552,6 +552,14 @@ class Engine:
             else:
                 lines.append(f"👥 {pt['n']}명 예약 시 1인당 {fmt(pt['per_person'])} (+{pt['diff']:,.0f}원)"
                              + ("" if pt["same_flight"] else " · 이 항공편은 남은 좌석 부족") + " · 특가석이 얼마 안 남았을 수 있어요")
+        if ex.get("selling"):
+            sl = ex["selling"]
+            if sl.get("text"):
+                lines.append(f"⏳ {html.escape(sl['text'])}")
+            if sl.get("prev_text"):
+                lines.append(f"⏳ {html.escape(sl['prev_text'])}")
+        if ex.get("deadline"):
+            lines.append(f"📆 {ex['deadline']['text']}")
         if ex.get("drop_prob"):
             lines.append(f"🎲 {ex['drop_prob']['text']} ({ex['drop_prob']['basis']})")
         if ex.get("alt"):
@@ -595,6 +603,94 @@ class Engine:
         if mega and not opened_early and w.get("auto_open_on_mega", True) and best.url:
             notify.open_url(best.url)
         return True
+
+    # ------------------------------------------------------------------ buy-by date / fare buckets
+    @staticmethod
+    def flight_sig(o: Offer) -> str | None:
+        legs = o.extra.get("legs") or []
+        fl = [str(l.get("flight") or "").replace(" ", "") for l in legs]
+        if not legs or not all(fl):
+            return None
+        return "/".join(fl) + f"@{o.depart_date}" + (f"~{o.return_date}" if o.return_date else "")
+
+    def _record_flights(self, w, key, offers: list[Offer]):
+        per: dict[str, float] = {}
+        for o in offers:
+            sig = self.flight_sig(o)
+            if sig and (sig not in per or o.price < per[sig]):
+                per[sig] = o.price
+        rows = sorted(per.items(), key=lambda kv: kv[1])[:20]
+        if rows:
+            try:
+                self.db.add_flight_prices(w["id"], key, rows)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _selling(self, w, key, best: Offer, prev_detail: dict | None) -> dict | None:
+        """Is the cheap fare on this flight running out? (the same flight stepping up in price)"""
+        out = {}
+        sig = self.flight_sig(best)
+        name = lambda sg: sg.split("@")[0].replace("/", " · ")  # noqa: E731
+        if sig:
+            st = detector.bucket_steps(self.db.flight_series(w["id"], key, sig))
+            if st:
+                days = max(1, round((time.time() - st["last_ts"]) / 86400))
+                out.update(steps=st["steps"], added=st["added"], flight=name(sig),
+                           text=f"{name(sig)} 특가석이 최근 2주 동안 {st['steps']}번 빠지며 {st['added']:,.0f}원 올랐어요"
+                                + (" · 남은 특가석이 적을 수 있어요" if st["steps"] >= 2 or days <= 3 else ""))
+        if prev_detail:
+            try:
+                prev = Offer(**{k: prev_detail[k] for k in ("source", "price", "depart_date", "return_date")},
+                             extra=prev_detail.get("extra") or {})
+                psig = self.flight_sig(prev)
+            except Exception:  # noqa: BLE001
+                psig = None
+            if psig and psig != sig:
+                ps = self.db.flight_series(w["id"], key, psig, days=4)
+                if len(ps) >= 2 and ps[-1][1] - ps[-2][1] >= max(detector.STEP_WON, ps[-2][1] * detector.STEP_PCT):
+                    out["prev_text"] = (f"지난번 최저가였던 {name(psig)}는 특가석이 빠져 "
+                                        f"{ps[-1][1] - ps[-2][1]:,.0f}원 올랐어요")
+        return out or None
+
+    def _deadline(self, dep, ret=None) -> dict | None:
+        ts, curve = getattr(self, "_curve_cache", (0, None))
+        if curve is None or time.time() - ts > 6 * 3600:
+            try:
+                curve = detector.rise_curve(self.db.curve_rows())
+            except Exception:  # noqa: BLE001
+                curve = {}
+            self._curve_cache = (time.time(), curve)
+        try:
+            from . import holidays_kr_jp
+            peak = bool(holidays_kr_jp.near_trip(dep, ret or None))
+        except Exception:  # noqa: BLE001
+            peak = False
+        d = dt.date.fromisoformat(dep)
+        peak = peak or (d.month == 12 and d.day >= 20) or (d.month == 1 and d.day <= 3) \
+            or (d.month == 7 and d.day >= 20) or (d.month == 8 and d.day <= 20)
+        return detector.buy_deadline(curve, dep, today(), peak)
+
+    def _deadline_remind(self, w, key, dl: dict | None, best: Offer, grade: dict | None):
+        """Telegram nudge 3 days before, the day before and on the buy-by date (once each)."""
+        if not dl or dl["days_until"] not in (3, 1, 0):
+            return
+        sent = {k: v for k, v in (self.s.get("deadline_sent") or {}).items() if time.time() - v < 30 * 86400}
+        sig = f"{w['id']}|{key}|{dl['date']}|{dl['days_until']}"
+        if sig in sent:
+            return
+        when = "오늘" if dl["days_until"] == 0 else ("내일" if dl["days_until"] == 1 else f"{dl['days_until']}일 뒤")
+        g = f" · 판정 {grade['label']}" if grade and grade.get("label") else ""
+        dates = day_txt(best.depart_date) + (f" → {day_txt(best.return_date)}" if best.return_date else " 편도")
+        body = "\n".join([
+            f"⏰ <b>구매 마지노선 {when}</b> · {html.escape(w['name'])}",
+            f"📅 {dates}",
+            f"💰 지금 최저 <b>{fmt(best.price)}</b>{g}",
+            f"📈 {dl['text']}",
+        ])
+        lk = links.all_links(w["origin"], w["destination"], best.depart_date, best.return_date, w["adults"])
+        if self._send(body, buttons=[[("🛒 예약하기", best.url or lk["스카이스캐너"])]]) is not False:
+            sent[sig] = time.time()
+            self.s.set("deadline_sent", sent)
 
     def _open_booking(self, w, best: Offer, combo: dict | None = None):
         """역대급: open the booking page in the browser right away. Google results go one step further,
@@ -678,6 +774,8 @@ class Engine:
                 summaries.append(f"{dep}~{ret or '편도'}: 조건에 맞는 {'왕복' if oc else '항공편'} 없음"
                                  + (f" · 편도 2장 {fmt(oc['price'])}" if oc else ""))
                 continue
+            self._record_flights(w, key, offers)
+            prev_row = self.db.latest_best_key(w["id"], key) if hasattr(self.db, "latest_best_key") else None
             hist = self.db.history(w["id"], key, "best")
             hist60 = self.db.history(w["id"], key, "best", days=60)
             allmin = self.db.all_time_min(w["id"], key, "best")
@@ -702,6 +800,12 @@ class Engine:
             detail["flag"] = v.flag
             detail["drop_prob"] = detector.drop_probability(self.db.obs_with_depart(w["id"]), best.price, days_left, daily)
             detail["weekday"] = self._weekday(w)
+            detail["deadline"] = self._deadline(dep, ret)
+            try:
+                prev_d = json.loads(prev_row["detail"]) if prev_row and prev_row.get("detail") else None
+            except ValueError:
+                prev_d = None
+            detail["selling"] = self._selling(w, key, best, prev_d)
             if ret:
                 detail["alt"] = self._alt_airport(w, dep, ret, best.price)
             if v.tier == "mega":
@@ -713,6 +817,7 @@ class Engine:
                 cheap = min(sus, key=lambda o: o.price)
                 detail["suspect"] = {"price": cheap.price, "agent": cheap.agent, "rating": cheap.extra.get("agent_rating")}
             detail["grade"] = self._grade_now(w, key, best.price, detail)
+            self._deadline_remind(w, key, detail.get("deadline"), best, detail["grade"])
             gl = (detail["grade"] or {}).get("label", "판단 중")
             self._step(w, f"{dep[5:]}~{(ret or '')[5:]}: 최저 {fmt(best.price)} ({best.source}) · 판정 {gl}"
                           + (f" · {'역대급' if v.tier == 'mega' else '특가'} 알림 대상" if v.tier else ""))
@@ -801,6 +906,9 @@ class Engine:
         per = self._per_source_min(offers)
         rt = self._best(offers)
         if rt:
+            fkey = f"{key}|{rt.depart_date}|{rt.return_date}"
+            self._record_flights(w, fkey, offers)
+            prev_row = self.db.latest_best_key(w["id"], key)
             detail = rt.to_dict()
             detail["alts"] = self.alternatives(offers)
             detail["value_pick"] = self._value_pick(offers)
@@ -813,6 +921,15 @@ class Engine:
             detail["signal"] = detector.buy_signal(daily, rt.price, None)
             detail["drop_prob"] = detector.drop_probability(self.db.obs_with_depart(w["id"]), rt.price, dl, daily)
             detail["weekday"] = self._weekday(w)
+            if rt.depart_date:
+                detail["deadline"] = self._deadline(rt.depart_date, rt.return_date)
+            try:
+                prev_d = json.loads(prev_row["detail"]) if prev_row and prev_row.get("detail") else None
+            except ValueError:
+                prev_d = None
+            if prev_d and (prev_d.get("depart_date"), prev_d.get("return_date")) != (rt.depart_date, rt.return_date):
+                prev_d = None                    # a different date pair: nothing to compare per flight
+            detail["selling"] = self._selling(w, fkey, rt, prev_d)
             rt_an = detector.anomaly(rt.price, rt_hist, detector.daily_baseline(rt_hist),
                                      self.db.all_time_min(w["id"], key, "best"))
             if rt_an and (not v.flag or rt_an["kind"] == "error"):
@@ -875,7 +992,14 @@ class Engine:
         v.baseline = None
         if v.tier == "mega" and best is rt:
             self._confirm_mega(w, v, best, per, d, r)
-        fired = self._fire(w, key, v, best, per, extra, combo)
+        fx = None
+        if best is rt and rt is not None:
+            row = self.db.latest_best_key(w["id"], key)
+            try:
+                fx = {k: v_ for k, v_ in json.loads(row["detail"]).items() if k in ("selling", "deadline")} if row else None
+            except (ValueError, TypeError):
+                fx = None
+        fired = self._fire(w, key, v, best, per, extra, combo, extras=fx)
         return summary + f" [{detector.TIER_LABEL[v.tier]}{' 알림' if fired else ''}]"
 
     def _weekday(self, w) -> dict | None:

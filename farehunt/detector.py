@@ -494,3 +494,106 @@ def hot_hours_text(info: dict) -> str | None:
             start = last = h
     spans.sort(key=lambda sp: -sum(info["weights"][i] for i in range(sp[0], sp[1] + 1)))
     return ", ".join(f"{WEEKDAYS[a // 24]} {a % 24:02d}~{b % 24 + 1:02d}시" for a, b in spans[:4])
+
+
+# ---------------------------------------------------------------- buy-by date (구매 마지노선)
+RISE_BINS = [(0, 6), (7, 13), (14, 20), (21, 27), (28, 41)]
+REF_MIN_DAYS = 42           # prices this far out are the 'early' reference
+RISE = 1.07                 # +7% over the early price counts as 'gone up'
+PRIOR_LEAD = 21             # short-haul Korea/Japan: fares climb in the last ~3 weeks
+PRIOR_LEAD_PEAK = 35        # holidays / peak season fill up earlier
+WD = "월화수목금토일"
+
+
+def rise_curve(rows: list[dict]) -> dict:
+    """How much fares rise as departure nears, learned from every watch's record.
+    rows: {'price','ts','depart','key','watch_id'}. Returns {(lo, hi): (median ratio, n)}."""
+    import datetime as _dt
+    groups: dict = {}
+    for r in rows:
+        if not r.get("depart"):
+            continue
+        try:
+            dep = _dt.date.fromisoformat(str(r["depart"])[:10])
+        except ValueError:
+            continue
+        dl = (dep - _dt.date.fromtimestamp(r["ts"])).days
+        if dl < 0:
+            continue
+        g = groups.setdefault((r.get("watch_id"), r["key"], str(r["depart"])[:10]), {})
+        g[dl] = min(g.get(dl, float("inf")), r["price"])
+    ratios: dict = {b: [] for b in RISE_BINS}
+    for g in groups.values():
+        early = [p for d, p in g.items() if d >= REF_MIN_DAYS]
+        if len(early) < 3:
+            continue
+        ref = statistics.median(early)
+        for d, p in g.items():
+            for b in RISE_BINS:
+                if b[0] <= d <= b[1]:
+                    ratios[b].append(p / ref)
+    return {b: (statistics.median(v), len(v)) for b, v in ratios.items() if v}
+
+
+def buy_deadline(curve: dict, depart: str, today=None, peak: bool = False) -> dict | None:
+    """The last day to buy before fares usually start climbing."""
+    import datetime as _dt
+    try:
+        dep = _dt.date.fromisoformat(depart[:10])
+    except (TypeError, ValueError):
+        return None
+    today = today or _dt.date.today()
+    lead, pct, basis = None, None, "일반적인 단거리 노선 경향"
+    known = [b for b in RISE_BINS if curve.get(b, (0, 0))[1] >= 5]
+    if len(known) >= 3 and known[0] == RISE_BINS[0]:
+        basis = "감시 기록"
+        for b in known:                                   # closest bin outward, while still 'risen'
+            if curve[b][0] >= RISE:
+                lead, pct = b[1] + 1, (curve[b][0] - 1) * 100
+            else:
+                break
+        if lead is None:                                   # no rise in the record: last week still fine
+            lead, pct = 7, (curve[RISE_BINS[0]][0] - 1) * 100
+    if lead is None:
+        lead = PRIOR_LEAD_PEAK if peak else PRIOR_LEAD
+        pct = 15.0 if not peak else 25.0
+    if peak and basis != "감시 기록":
+        basis += " · 연휴/성수기"
+    dl_date = dep - _dt.timedelta(days=lead)
+    until = (dl_date - today).days
+    md = f"{dl_date.month}/{dl_date.day}({WD[dl_date.weekday()]})"
+    rise = f"평균 +{pct:.0f}%" if pct and pct > 0 else "크게 오르지 않음"
+    if until > 0:
+        text = f"{md}까지 사세요 · 출발 {lead}일 전부터 {rise} ({basis})"
+    elif until == 0:
+        text = f"오늘이 마지노선 · 출발 {lead}일 전부터 {rise} ({basis})"
+    else:
+        text = f"마지노선 {md} 지남 · 지금부터는 오를 가능성이 커요 ({basis})"
+    return {"date": dl_date.isoformat(), "lead": lead, "days_until": until, "pct": pct, "basis": basis,
+            "label": f"마지노선 {md}" if until >= 0 else "마지노선 지남", "text": text}
+
+
+# ---------------------------------------------------------------- fare buckets selling out (특가석 매진)
+STEP_PCT, STEP_WON = 0.05, 7000
+
+
+def bucket_steps(series: list[tuple[float, float]], days: int = 14, now: float | None = None) -> dict | None:
+    """One flight's price over time [(ts, price)]. Airlines sell a flight in fare 'buckets': when the cheap
+    bucket is sold, the same flight jumps a step and rarely comes back. Count such steps (rises that held)."""
+    now = now or time.time()
+    s = sorted((t, p) for t, p in series if now - t <= days * 86400)
+    if len(s) < 2:
+        return None
+    steps, added, last_ts, last_up = 0, 0.0, None, 0.0
+    for i in range(1, len(s)):
+        prev, cur = s[i - 1][1], s[i][1]
+        if cur - prev >= max(STEP_WON, prev * STEP_PCT):
+            held = all(p >= cur - max(STEP_WON, prev * STEP_PCT) / 2 for _, p in s[i:])
+            if held:
+                steps += 1
+                added += cur - prev
+                last_ts, last_up = s[i][0], cur - prev
+    if not steps:
+        return None
+    return {"steps": steps, "added": added, "last_ts": last_ts, "last_up": last_up,
+            "first": s[0][1], "now": s[-1][1]}

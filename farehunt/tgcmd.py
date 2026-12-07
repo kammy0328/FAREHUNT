@@ -193,8 +193,18 @@ class TelegramCommands(threading.Thread):
             dates = ""
             if b and b["depart"]:
                 dates = f" · {b['depart'][5:].replace('-', '/')}" + (f"~{b['ret'][5:].replace('-', '/')}" if b["ret"] else "")
+            extra = ""
+            try:
+                import json as _j
+                d = _j.loads(b["detail"]) if b and b.get("detail") else {}
+                if d.get("deadline"):
+                    extra += f"\n📆 {d['deadline']['text']}"
+                if (d.get("selling") or {}).get("text"):
+                    extra += f"\n⏳ {html.escape(d['selling']['text'])}"
+            except Exception:  # noqa: BLE001
+                pass
             lines.append(f"\n🟢 <b>{html.escape(w['name'])}</b>\n최저 {price}{dates}\n"
-                         f"마지막 확인 {_ago(last)} · 다음 {nxt}")
+                         f"마지막 확인 {_ago(last)} · 다음 {nxt}{extra}")
         return "\n".join(lines)
 
     def cmd_pause(self, _=""):

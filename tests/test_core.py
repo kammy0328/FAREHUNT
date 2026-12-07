@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import time
 
 import pytest
@@ -1077,3 +1078,52 @@ def test_mega_opens_seller_booking_page(env, monkeypatch):
     rest = opened[0][len("file:///"):]
     page = open(rest if ":" in rest[:3] else "/" + rest, encoding="utf-8").read()
     assert 'name="u" value="abc"' in page and "clk/f" in page
+
+
+def test_buy_deadline_and_curve():
+    from farehunt import detector
+    today_ = dt.date(2027, 1, 1)
+    d = detector.buy_deadline({}, "2027-03-01", today_)
+    assert d["lead"] == 21 and d["date"] == "2027-02-08" and "까지 사세요" in d["text"]
+    assert detector.buy_deadline({}, "2027-01-10", today_)["days_until"] < 0
+    # learned: fares +20% inside 2 weeks, flat before
+    rows = []
+    for k in range(6):
+        dep = dt.date(2027, 3, 1 + k)
+        for dl in range(0, 70, 2):
+            ts = time.mktime((dep - dt.timedelta(days=dl)).timetuple()) + 3600
+            rows.append({"watch_id": "w", "key": str(k), "depart": dep.isoformat(), "ts": ts,
+                         "price": 120000 if dl <= 13 else 100000})
+    c = detector.rise_curve(rows)
+    d2 = detector.buy_deadline(c, "2027-03-01", today_)
+    assert d2["lead"] == 14 and d2["basis"] == "감시 기록" and round(d2["pct"]) == 20
+
+
+def test_bucket_steps():
+    from farehunt import detector
+    now = time.time()
+    s = [(now - 5 * DAY, 100000), (now - 4 * DAY, 100000), (now - 3 * DAY, 112000), (now - 1 * DAY, 125000)]
+    st = detector.bucket_steps(s, now=now)
+    assert st["steps"] == 2 and st["added"] == 25000
+    assert detector.bucket_steps([(now - DAY, 100000), (now, 120000), (now + 1, 100000)], now=now + 2) is None
+
+
+def test_selling_detected_in_check(env, monkeypatch):
+    s, db, fake, eng, sent, opened = env
+    from farehunt.sources.base import make_leg
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    w = new_watch(name="t", mode="fixed", date_pairs=[[dep, ""]], include_bag=False, outbound_hours=None,
+                  return_hours=None, sources={"google": True, "skyscanner": False, "naver": False})
+    price = {"v": 100000}
+
+    def g(ww, d, r):
+        return [Offer("google", price["v"], d, r, url="https://g",
+                      extra={"legs": [make_leg(airline="진에어", flight="LJ 281")]})], {}
+    monkeypatch.setattr(fake, "google", g)
+    eng.check_watch(w)
+    price["v"] = 115000
+    eng.check_watch(w)
+    row = db.latest_best_key(w["id"], f"{dep}|")
+    d = json.loads(row["detail"])
+    assert d["selling"]["steps"] == 1 and "LJ281" in d["selling"]["text"]
+    assert d["deadline"]["lead"] in (21, 35)

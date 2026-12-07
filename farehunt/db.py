@@ -60,6 +60,10 @@ CREATE INDEX IF NOT EXISTS ix_source_events ON source_events(source, ts);
 CREATE TABLE IF NOT EXISTS sale_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, airline TEXT, ts REAL, source TEXT, text TEXT
 );
+CREATE TABLE IF NOT EXISTS flight_prices (
+    watch_id TEXT, key TEXT, flight TEXT, price REAL, ts REAL
+);
+CREATE INDEX IF NOT EXISTS ix_fp ON flight_prices(watch_id, key, flight, ts);
 CREATE TABLE IF NOT EXISTS alert_meta (
     alert_id INTEGER PRIMARY KEY, watch_id TEXT, airline TEXT, hour INTEGER, tier TEXT,
     vote INTEGER, vote_ts REAL
@@ -110,6 +114,26 @@ class DB:
             (watch_id, source, time.time() - days * DAY),
         )
 
+    def curve_rows(self, days=365):
+        """Daily-ish best prices of every watch with their departure dates (for the rise-before-departure curve)."""
+        return self._all(
+            "SELECT watch_id, key, depart, MIN(price) AS price, MIN(ts) AS ts FROM observations "
+            "WHERE source='best' AND depart IS NOT NULL AND ts>=? "
+            "GROUP BY watch_id, key, depart, CAST(ts / 86400 AS INTEGER)", (time.time() - days * DAY,))
+
+    # ---------- per-flight prices (fare buckets) ----------
+    def add_flight_prices(self, watch_id, key, rows, ts=None):
+        ts = ts or time.time()
+        with self._lock:
+            self.conn.executemany("INSERT INTO flight_prices(watch_id,key,flight,price,ts) VALUES (?,?,?,?,?)",
+                                  [(watch_id, key, f, float(p), ts) for f, p in rows])
+            self.conn.commit()
+
+    def flight_series(self, watch_id, key, flight, days=21):
+        return [(r["ts"], r["price"]) for r in self._all(
+            "SELECT ts, price FROM flight_prices WHERE watch_id=? AND key=? AND flight=? AND ts>=? ORDER BY ts",
+            (watch_id, key, flight, time.time() - days * DAY))]
+
     def all_time_min(self, watch_id, key, source="best", before=None):
         before = before or time.time()
         r = self._all(
@@ -122,6 +146,11 @@ class DB:
         return self._all(
             "SELECT * FROM observations WHERE watch_id=? ORDER BY ts DESC LIMIT ?", (watch_id, limit)
         )
+
+    def latest_best_key(self, watch_id, key, source="best"):
+        r = self._all("SELECT * FROM observations WHERE watch_id=? AND key=? AND source=? ORDER BY ts DESC LIMIT 1",
+                      (watch_id, key, source))
+        return r[0] if r else None
 
     def latest_best(self, watch_id, source="best"):
         r = self._all(
@@ -253,6 +282,7 @@ class DB:
                     FROM observations WHERE ts < ?) WHERE rn = 1)""", (cut, cut))
         removed = before - self._all("SELECT COUNT(*) n FROM observations")[0]["n"]
         self._exec("DELETE FROM runs WHERE ts < ?", (cut,))
+        self._exec("DELETE FROM flight_prices WHERE ts < ?", (time.time() - 45 * DAY,))
         self._exec("DELETE FROM source_events WHERE ts < ?", (time.time() - 60 * DAY,))
         if removed > 5000:
             with self._lock:

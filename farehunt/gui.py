@@ -1165,7 +1165,7 @@ class CardCanvas:
         else:
             y = self.best_hint(x, y, maxw, d)
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=url: webbrowser.open(u), True)
-        n_more = sum(bool(v) for v in (d.get("signal"), d.get("drop_prob"), d.get("weekday"), d.get("alt"), d.get("party"),
+        n_more = sum(bool(v) for v in (d.get("signal"), d.get("deadline"), d.get("selling"), d.get("drop_prob"), d.get("weekday"), d.get("alt"), d.get("party"),
                                        d.get("suspect"),
                                        d.get("value_pick"), d.get("nearby"), hol))
         lx = x + bw + px(18)
@@ -1477,14 +1477,14 @@ class CardCanvas:
             eff = base
         return f"{base:g}시간마다" + (f" (지금은 {eff:g}시간)" if abs(eff - base) > 0.05 else "")
 
-    def info_line(self, x, y, maxw, label, text, link=None, cmd=None):
+    def info_line(self, x, y, maxw, label, text, link=None, cmd=None, color=None):
         """'label  text ...  link ›' with the text wrapped inside the space left for it."""
         _, lw, lh = self.text(x, y, label, 9, ACCENT, True)
         lkw = 0
         if link:
             lkw, _ = self.link(x + maxw, y, link, cmd, ACCENT, ACCENT_HI, 9, True, anchor="ne")
         tx = x + lw + px(10)
-        _, _, th = self.text(tx, y, text, 9, MUTED, width=max(px(120), x + maxw - tx - (lkw + px(14) if link else 0)))
+        _, _, th = self.text(tx, y, text, 9, color or MUTED, width=max(px(120), x + maxw - tx - (lkw + px(14) if link else 0)))
         return y + max(lh, th) + px(6)
 
     def live_strip(self, x, y, width, lv):
@@ -1514,6 +1514,9 @@ class CardCanvas:
         if sg:
             col = {"good": (GOOD, GOOD_BG), "warn": (WARN, WARN_BG)}.get(sg.get("level"), (MUTED, CARD_HI))
             chips.append((sg["label"], *col, sg.get("reason", "")))
+        sl = d.get("selling") or {}
+        if sl.get("steps"):
+            chips.append(("특가석 줄어드는 중" if sl["steps"] >= 2 else "특가석 빠짐", WARN, WARN_BG, ""))
         if ex.get("agent_is_airline"):
             chips.append(("항공사 직판", GOOD, GOOD_BG, ""))
         elif ex.get("agent_rating"):
@@ -1535,6 +1538,13 @@ class CardCanvas:
             if first_reason:
                 self.text(cx + px(4), y + px(2), first_reason, 9, FAINT)
             y += h_ + px(8)
+        dl = d.get("deadline")
+        if dl:
+            y = self.info_line(x, y, maxw, "마지노선", dl["text"], color=WARN if 0 <= dl["days_until"] <= 7 else None)
+        if sl.get("text"):
+            y = self.info_line(x, y, maxw, "특가석", sl["text"], color=WARN)
+        if sl.get("prev_text"):
+            y = self.info_line(x, y, maxw, "특가석", sl["prev_text"], color=WARN)
         if d.get("party"):
             y = self.party_line(x, y, maxw, d["party"])
         if d.get("suspect"):
