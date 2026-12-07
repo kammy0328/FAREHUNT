@@ -136,7 +136,7 @@ def check_prices(cfg, st):
                     head = "🚨 <b>오류 운임 의심</b>" if an and an["kind"] == "error" else "📉 <b>급락 포착</b>"
                     legs = best.extra.get("legs") or []
                     fl = " / ".join(f"{l.get('airline', '')} {(l.get('dep') or '')[11:16]}" for l in legs)
-                    send(f"{head} · {html.escape(w['name'])}\n💰 <b>{fmt(best.price)}</b> (최근 중앙값보다 {pct:.0f}% 쌈)\n"
+                    send(f"{head} · {html.escape(w['name'])}\n💰 <b>{fmt(best.price)}</b> (최근 중앙값보다 {med - best.price:,.0f}원 -{pct:.0f}% 쌈)\n"
                          f"📅 {dep} ~ {ret or '편도'}\n✈️ {html.escape(fl)}\n"
                          f"PC 앱이 켜져 있으면 전체 사이트로 다시 확인해요", best.url, "네이버에서 예약")
                     alerted[key] = best.price

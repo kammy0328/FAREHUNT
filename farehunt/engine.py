@@ -1408,7 +1408,7 @@ class Engine:
             head = "🚨 <b>오류 운임 의심</b>" if an and an["kind"] == "error" else "🌏 <b>출발지 특가</b>"
             stops = "직항" if not d.get("stops") else f"{d['stops']}회 경유"
             text = (f"{head} · {self.EXPLORE_ORIGINS[org]} 출발\n✈️ {html.escape(d['name'])} ({html.escape(d['country'])}) "
-                    f"{d['code']}\n💰 <b>{fmt(d['price'])}</b> 왕복 1인 · 평소보다 {pct:.0f}% 쌈 (평소 {fmt(med)})\n"
+                    f"{d['code']}\n💰 <b>{fmt(d['price'])}</b> 왕복 1인 · 평소보다 {med - d['price']:,.0f}원 (-{pct:.0f}%) 쌈 (평소 {fmt(med)})\n"
                     f"📅 {day_txt(d['dep'])} ~ {day_txt(d['ret'])} · {stops} {html.escape(d.get('airline') or '')}")
             title = f"{self.EXPLORE_ORIGINS[org]} → {d['name']} {fmt(d['price'])}"
             self.db.add_alert(self.EXPLORE_ID, f"{org}-{d['code']}", "deal", d["price"], title, text, d["link"])
@@ -1418,7 +1418,7 @@ class Engine:
                 self._urgent(text, d["link"], "구글에서 보기")
             if self.s.get("toast", True):
                 try:
-                    notify.toast(title, f"평소보다 {pct:.0f}% 쌈", d["link"], self.icon_path)
+                    notify.toast(title, f"평소보다 {med - d['price']:,.0f}원 (-{pct:.0f}%) 쌈", d["link"], self.icon_path)
                 except Exception:  # noqa: BLE001
                     pass
         msg = f"{self.EXPLORE_ORIGINS[org]} 출발 {len(rows)}곳 확인, 특가 {len(found)}건"
@@ -1553,7 +1553,9 @@ class Engine:
         diff = ""
         if day_ago:
             dlt = cur["price"] - day_ago[0]["price"]
-            diff = " (어제와 같음)" if abs(dlt) < 1 else f" ({'▲' if dlt > 0 else '▼'}{abs(dlt):,.0f})"
+            pct_ = abs(dlt) / day_ago[0]["price"] * 100 if day_ago[0]["price"] else 0
+            diff = " (어제와 같음)" if abs(dlt) < 1 else (
+                f" (어제보다 {'▲' if dlt > 0 else '▼'}{abs(dlt):,.0f}원 {'+' if dlt > 0 else '-'}{pct_:.1f}%)")
         dates = f"{cur['depart']}~{cur['ret']}" if cur["ret"] else (cur["depart"] or "")
         low_txt = " · 30일 최저 갱신!" if cur["price"] <= low else f" · 30일 최저 {fmt(low)}"
         kind = {"calendar": "편도 2장 합계 (조건 확인 전)", "combo": "편도 2장 (따로 예약)"}.get(src, "왕복")

@@ -75,11 +75,13 @@ def buy_signal(daily: list[tuple], current: float, days_left: int | None) -> dic
     if current <= low * 1.02:
         return {"label": "지금이 최저 수준", "level": "good", "reason": f"{dl}최근 30일 최저가 근처예요"}
     if days_left is not None and days_left <= 21 and slope > 0.3:
-        return {"label": "지금 사는 걸 추천", "level": "warn", "reason": f"{dl}하루 평균 {slope:.1f}%씩 오르는 중"}
+        return {"label": "지금 사는 걸 추천", "level": "warn",
+                "reason": f"{dl}하루 평균 {abs(b):,.0f}원 (+{slope:.1f}%)씩 오르는 중"}
     if slope < -0.3 and (days_left is None or days_left > 30):
-        return {"label": "더 지켜봐도 돼요", "level": "info", "reason": f"{dl}하루 평균 {-slope:.1f}%씩 내리는 중"}
+        return {"label": "더 지켜봐도 돼요", "level": "info",
+                "reason": f"{dl}하루 평균 {abs(b):,.0f}원 (-{-slope:.1f}%)씩 내리는 중"}
     if slope > 0.3:
-        return {"label": "오르는 중", "level": "warn", "reason": f"{dl}하루 평균 {slope:.1f}%씩 오르는 중"}
+        return {"label": "오르는 중", "level": "warn", "reason": f"{dl}하루 평균 {abs(b):,.0f}원 (+{slope:.1f}%)씩 오르는 중"}
     return {"label": "보합", "level": "info", "reason": f"{dl}큰 변화 없음"}
 
 
@@ -113,9 +115,9 @@ def evaluate(price: float, history: list[dict], all_time_min: float | None,
         v.drop_pct = drop
         if drop >= mega_pct and (v.all_time_low or base_src not in ("최근 30일 중앙값", "구글 가격 기록 중앙값")
                                  and not base_src.startswith("출발")):
-            bump("mega", f"{base_src} 대비 -{drop:.0f}%")
+            bump("mega", f"{base_src}({base:,.0f}원)보다 {base - price:,.0f}원 싸요 (-{drop:.0f}%)")
         elif drop >= deal_pct:
-            bump("deal", f"{base_src} 대비 -{drop:.0f}%")
+            bump("deal", f"{base_src}({base:,.0f}원)보다 {base - price:,.0f}원 싸요 (-{drop:.0f}%)")
 
     if insights:
         level = (insights.get("price_level") or "").lower()
@@ -162,13 +164,15 @@ def anomaly(price: float, history: list[dict], baseline: float | None, all_time_
         ref = statistics.median(h["price"] for h in history)
     if ref and price <= ref * ERROR_RATIO and (all_time_min is None or price < all_time_min * 0.9):
         pct = (1 - price / ref) * 100
-        return {"kind": "error", "pct": pct, "reason": f"평소보다 {pct:.0f}% 낮은 비정상 가격 (오류 운임 의심)"}
+        return {"kind": "error", "pct": pct,
+                "reason": f"평소보다 {ref - price:,.0f}원 (-{pct:.0f}%) 낮은 비정상 가격 (오류 운임 의심)"}
     recent = [h["price"] for h in history if now - h["ts"] <= DROP_HOURS * 3600]
     if len(recent) >= 1:
         prev = statistics.median(recent)
         pct = (1 - price / prev) * 100
         if pct >= DROP_PCT:
-            return {"kind": "drop", "pct": pct, "reason": f"{DROP_HOURS}시간 만에 {pct:.0f}% 급락"}
+            return {"kind": "drop", "pct": pct,
+                    "reason": f"{DROP_HOURS}시간 만에 {prev - price:,.0f}원 (-{pct:.0f}%) 급락"}
     return None
 
 
@@ -272,9 +276,9 @@ def weekday_pattern(cal: dict, min_per_day: int = 2) -> dict | None:
 def weekday_text(out_pat: dict | None, back_pat: dict | None) -> str | None:
     parts = []
     if out_pat and out_pat["cheap_pct"] >= 3:
-        parts.append(f"가는 편은 {out_pat['cheap']}요일 출발이 평균보다 {out_pat['cheap_pct']:.0f}% 저렴")
+        parts.append(f"가는 편은 {out_pat['cheap']}요일 출발이 평균보다 {out_pat['cheap_won']:,.0f}원 ({out_pat['cheap_pct']:.0f}%) 저렴")
     if back_pat and back_pat["cheap_pct"] >= 3:
-        parts.append(f"오는 편은 {back_pat['cheap']}요일이 {back_pat['cheap_pct']:.0f}% 저렴")
+        parts.append(f"오는 편은 {back_pat['cheap']}요일이 {back_pat['cheap_won']:,.0f}원 ({back_pat['cheap_pct']:.0f}%) 저렴")
     return " · ".join(parts) or None
 
 
@@ -327,9 +331,9 @@ def price_grade(price: float, history: list[dict], all_time_min: float | None = 
         g = 4
     label, level = GRADES[g]
     if pct <= -1:
-        reason = f"평소보다 {-pct:.0f}% 쌈"
+        reason = f"평소보다 {ref - price:,.0f}원 (-{-pct:.0f}%) 쌈"
     elif pct >= 1:
-        reason = f"평소보다 {pct:.0f}% 비쌈"
+        reason = f"평소보다 {price - ref:,.0f}원 (+{pct:.0f}%) 비쌈"
     else:
         reason = "평소 수준"
     if near_low and len(history) >= 3:
