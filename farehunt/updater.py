@@ -1,7 +1,10 @@
 """Update FAREHUNT from GitHub Releases, from inside the app (only when the user presses the button).
 
-The new exe is downloaded next to Windows' temp files, then a tiny script waits until this process
-has exited, copies it over the running exe (retrying while Windows still holds the file) and starts it.
+Two ways FAREHUNT can be on the PC:
+- installed with FAREHUNT_Setup.exe (folder with unins000.exe): we download the new Setup and run it
+  silently; it closes the app, replaces the files and starts FAREHUNT again.
+- the single portable FAREHUNT.exe: a tiny script waits until this process has exited, copies the new
+  exe over the running one (retrying while Windows still holds the file) and starts it.
 Data lives in %APPDATA%\\FAREHUNT, so watches and history are untouched (and backed up on first start).
 """
 from __future__ import annotations
@@ -28,8 +31,12 @@ def latest() -> dict | None:
     if r.status_code != 200:
         return None
     j = r.json()
-    exe = next((a for a in j.get("assets", []) if a["name"].lower().endswith(".exe")), None)
-    return {"tag": j.get("tag_name", ""), "version": ".".join(map(str, _ver(j.get("tag_name", "")))),
+    assets = [a for a in j.get("assets", []) if a["name"].lower().endswith(".exe")]
+    setup = next((a for a in assets if "setup" in a["name"].lower()), None)
+    exe = next((a for a in assets if "setup" not in a["name"].lower()), None)
+    if installed() and setup:
+        exe = setup
+    return {"setup": bool(exe is setup and setup),"tag": j.get("tag_name", ""), "version": ".".join(map(str, _ver(j.get("tag_name", "")))),
             "url": exe["browser_download_url"] if exe else None, "size": exe["size"] if exe else 0,
             "page": j.get("html_url"), "notes": (j.get("body") or "").strip()[:600],
             "published": j.get("published_at", "")}
@@ -39,12 +46,20 @@ def is_newer(info: dict | None, current: str) -> bool:
     return bool(info and info.get("url") and _ver(info["version"]) > _ver(current))
 
 
+def installed() -> bool:
+    """True when this copy was installed by FAREHUNT_Setup.exe (Inno Setup leaves unins000.exe next to it)."""
+    if not getattr(sys, "frozen", False):
+        return False
+    return os.path.exists(os.path.join(os.path.dirname(sys.executable), "unins000.exe"))
+
+
 def can_self_update() -> bool:
     return sys.platform == "win32" and getattr(sys, "frozen", False)
 
 
 def download(info: dict, progress=None) -> str:
-    path = os.path.join(tempfile.gettempdir(), "FAREHUNT_update.exe")
+    name = "FAREHUNT_Setup_update.exe" if info.get("setup") else "FAREHUNT_update.exe"
+    path = os.path.join(tempfile.gettempdir(), name)
     with requests.get(info["url"], stream=True, timeout=60) as r:
         r.raise_for_status()
         total = int(r.headers.get("content-length") or info.get("size") or 0)
@@ -61,7 +76,14 @@ def download(info: dict, progress=None) -> str:
 
 
 def apply(new_exe: str):
-    """Start the swap script; the caller must quit the app right after."""
+    """Start the swap script (or the silent installer); the caller must quit the app right after."""
+    flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+    if "Setup" in os.path.basename(new_exe):
+        # /SILENT shows only a small progress window; Setup closes the app if needed and starts it again ([Run])
+        subprocess.Popen([new_exe, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS",
+                          "/NOCANCEL"],
+                         creationflags=0x00000008, close_fds=True, env=clean_env())
+        return
     exe = sys.executable
     script = os.path.join(tempfile.gettempdir(), "FAREHUNT_update.cmd")
     with open(script, "w", encoding="mbcs" if sys.platform == "win32" else "utf-8") as f:
@@ -79,7 +101,6 @@ del "{new_exe}" >nul 2>&1
 start "" "{exe}"
 del "%~f0"
 """)
-    flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
     subprocess.Popen(["cmd", "/c", script], creationflags=flags, close_fds=True, env=clean_env())
 
 

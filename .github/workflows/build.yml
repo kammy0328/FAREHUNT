@@ -57,10 +57,55 @@ jobs:
           $v = python -c "from farehunt.config import VERSION; print(VERSION)"
           "tag=v$v.${{ github.run_number }}" >> $env:GITHUB_OUTPUT
 
+      - name: Build folder version for the installer
+        run: >
+          pyinstaller FAREHUNT.py --onedir --windowed --name FAREHUNT
+          --icon assets/icon.ico
+          --add-data "assets;assets"
+          --collect-data customtkinter
+          --collect-all selenium
+          --hidden-import pystray._win32
+          --hidden-import winotify
+          --distpath distdir --workpath builddir
+          --noconfirm
+
+      - name: Self-test folder version
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath distdir\FAREHUNT\FAREHUNT.exe -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "selftest (onedir) failed: $($p.ExitCode)" }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command iscc).Source }
+          $v = python -c "from farehunt.config import VERSION; print(VERSION)"
+          & $iscc "/DAppVer=$v" "/DSrc=..\distdir\FAREHUNT" installer\FAREHUNT.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
+          Get-Item dist\FAREHUNT_Setup.exe
+
+      - name: Installer smoke test (silent install, run, uninstall)
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\FAREHUNT_Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$env:RUNNER_TEMP\fh" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup failed: $($p.ExitCode)" }
+          Start-Sleep 3
+          Get-Process FAREHUNT -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
+          $p = Start-Process "$env:RUNNER_TEMP\fh\FAREHUNT.exe" -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installed selftest failed: $($p.ExitCode)" }
+          if (-not (Test-Path "$env:RUNNER_TEMP\fh\unins000.exe")) { throw "no uninstaller" }
+          $p = Start-Process "$env:RUNNER_TEMP\fh\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: FAREHUNT ${{ steps.ver.outputs.tag }}
-          files: dist/FAREHUNT.exe
+          files: |
+            dist/FAREHUNT.exe
+            dist/FAREHUNT_Setup.exe
           make_latest: true

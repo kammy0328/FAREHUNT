@@ -936,3 +936,21 @@ def test_update_relaunch_env(monkeypatch):
     env = updater.clean_env()
     assert "_MEIPASS2" not in env and "_PYI_APPLICATION_HOME_DIR" not in env
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+
+def test_update_picks_installer_only_when_installed(monkeypatch):
+    from farehunt import updater
+
+    class R:
+        status_code = 200
+
+        def json(self):
+            return {"tag_name": "v9.0.0.1", "html_url": "x", "assets": [
+                {"name": "FAREHUNT.exe", "browser_download_url": "u/portable", "size": 1},
+                {"name": "FAREHUNT_Setup.exe", "browser_download_url": "u/setup", "size": 2}]}
+    monkeypatch.setattr(updater.requests, "get", lambda *a, **k: R())
+    monkeypatch.setattr(updater, "installed", lambda: False)
+    assert updater.latest()["url"] == "u/portable"
+    monkeypatch.setattr(updater, "installed", lambda: True)
+    i = updater.latest()
+    assert i["url"] == "u/setup" and i["setup"]

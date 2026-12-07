@@ -2671,6 +2671,11 @@ class StatusPage(ctk.CTkFrame):
 
 class App(ctk.CTk):
     def __init__(self, minimized=False):
+        try:   # keep the "start with Windows" entry pointing at this copy (e.g. after moving to the installer)
+            if getattr(sys, "frozen", False) and autostart_enabled():
+                set_autostart(True)
+        except Exception:  # noqa: BLE001
+            pass
         ctk.set_appearance_mode("dark")
         boot = Settings()
         try:
