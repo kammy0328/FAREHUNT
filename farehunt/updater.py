@@ -80,4 +80,16 @@ start "" "{exe}"
 del "%~f0"
 """)
     flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-    subprocess.Popen(["cmd", "/c", script], creationflags=flags, close_fds=True)
+    subprocess.Popen(["cmd", "/c", script], creationflags=flags, close_fds=True, env=clean_env())
+
+
+def clean_env() -> dict:
+    """Environment for starting a *separate* copy of the app. A one-file exe passes private variables
+    (_MEIPASS2 / _PYI_*) to its children; if the new exe inherits them it looks for its DLLs in this
+    process's temporary folder - which is deleted when we quit ('Failed to load Python DLL')."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_MEI", "_PYI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass and "PATH" in env:          # drop this run's temp folder from PATH as well
+        env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if not p.startswith(meipass))
+    return env

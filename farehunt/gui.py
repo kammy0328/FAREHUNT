@@ -2519,7 +2519,11 @@ class StatusPage(ctk.CTkFrame):
         T(r, f"버전 {VERSION}", 11, TEXT, True, bg=CARD).pack(side="left")
         if info and updater.is_newer(info, VERSION):
             T(r, f"   새 버전 {info['version']} 이 나왔어요", 10, GOOD, True, bg=CARD).pack(side="left")
-            Btn(r, "지금 업데이트", app.start_update, kind="primary", width=130).pack(side="right")
+            busy = getattr(app, "_updating", False)
+            b_ = Btn(r, "받는 중..." if busy else "지금 업데이트", app.start_update, kind="primary", width=130)
+            if busy:
+                b_.configure(state="disabled")
+            b_.pack(side="right")
         else:
             T(r, "   최신 버전이에요" if info else "   업데이트 확인 중", 10, FAINT, bg=CARD).pack(side="left")
             Btn(r, "업데이트 확인", app.check_update, width=120).pack(side="right")
@@ -2833,11 +2837,12 @@ class App(ctk.CTk):
 
     def start_update(self):
         info = self.update_info
-        if not info:
+        if not info or getattr(self, "_updating", False):
             return
         if not updater.can_self_update():
             webbrowser.open(info["page"])
             return
+        self._updating = True
         self.update_msg = "새 버전을 받는 중... 0%"
         self.refresh_all()
 
@@ -2849,6 +2854,7 @@ class App(ctk.CTk):
             try:
                 path = updater.download(info, prog)
             except Exception as e:  # noqa: BLE001
+                self._updating = False
                 self.update_msg = f"다운로드 실패: {e}"
                 self.events.put(("update", {}))
                 return
@@ -3232,7 +3238,7 @@ class App(ctk.CTk):
                            if kind == "telegram_missing" else f"텔레그램 전송 실패: {data.get('error', '')[:80]}")
                     self.toast_status(msg)
                 if kind == "update":
-                    self._show_update_pill()
+                    pass
                     if self.current == "상태":
                         self.pages["상태"].refresh()
                 if kind == "update_progress":
@@ -3246,6 +3252,7 @@ class App(ctk.CTk):
                         updater.apply(data["path"])
                         self.after(300, self.quit_app)
                     except Exception as e:  # noqa: BLE001
+                        self._updating = False
                         self.update_msg = f"설치 실패: {e}"
                         self.pages["상태"].refresh()
         except queue.Empty:

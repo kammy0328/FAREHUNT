@@ -927,3 +927,12 @@ def test_feed_matching_ignores_brands():
     assert feeds.match("서울출발 오사카행 특가 9만원", [w])
     assert feeds.match("Seoul to Osaka $89 roundtrip", [w])
     assert feeds.match_origin("[서울우유공식몰] 우유 21,600원") is None
+
+
+def test_update_relaunch_env(monkeypatch):
+    from farehunt import updater
+    monkeypatch.setenv("_MEIPASS2", "C:/x")
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", "C:/x")
+    env = updater.clean_env()
+    assert "_MEIPASS2" not in env and "_PYI_APPLICATION_HOME_DIR" not in env
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
