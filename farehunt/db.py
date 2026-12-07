@@ -170,6 +170,12 @@ class DB:
             return
         self._exec(f"UPDATE alert_meta SET vote=NULL WHERE watch_id=? AND {field}=?", (watch_id, value))
 
+    def alerts_of(self, watch_id):
+        return self._all("SELECT id, title FROM alerts WHERE watch_id=?", (watch_id,))
+
+    def delete_alert(self, alert_id):
+        self._exec("DELETE FROM alerts WHERE id=?", (alert_id,))
+
     def count_alerts(self, watch_id, days=30, tiers=("deal", "mega")):
         q = ",".join("?" * len(tiers))
         r = self._all(f"SELECT COUNT(*) n FROM alerts WHERE watch_id=? AND ts>=? AND tier IN ({q})",

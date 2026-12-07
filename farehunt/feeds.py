@@ -39,6 +39,8 @@ ALIASES = {
     "OKA": ["okinawa", "오키나와", "oka", "沖縄"],
     "PUS": ["busan", "부산", "김해", "pus"],
 }
+FLIGHTY_W = re.compile(r"(항공|비행|왕복|편도|항공권|티켓|직항|경유|출발|도착|노선|공항|flight|fare|round.?trip|one.?way|"
+                       r"airline|airfare|nonstop|airport|\bto\b)", re.I)
 FAREISH = re.compile(r"(원|₩|\$|usd|krw|jpy|¥|특가|항공|왕복|편도|fare|round.?trip|one.?way|flight|에러|오류)", re.I)
 URGENT = re.compile(r"(error fare|mistake fare|glitch|에러\s?페어|에러\s?운임|오류\s?운임|오발권|가격\s?오류)", re.I)
 
@@ -53,13 +55,25 @@ def terms_for(code: str) -> set[str]:
     return {x for x in t if len(x) >= 2}
 
 
+# a Korean place name glued to other Korean text is usually a brand ("서울우유", "부산어묵"), unless what
+# follows is a travel word ("서울출발", "오사카행", "인천공항")
+_KO_OK_AFTER = ("출발", "발", "행", "에서", "에", "왕복", "편도", "공항", "노선", "직항", "경유", "도착", "으로", "로", "까지", "간")
+
+
 def _hit(text: str, terms: set[str]) -> bool:
     for t in terms:
         if re.fullmatch(r"[a-z]{3}", t):            # airport codes only as whole words
             if re.search(rf"\b{t}\b", text):
                 return True
-        elif t in text:
-            return True
+            continue
+        if re.fullmatch(r"[a-z .]+", t):            # English names as words ("osaka", not "osakana")
+            if re.search(rf"\b{re.escape(t)}\b", text):
+                return True
+            continue
+        for m in re.finditer(re.escape(t), text):
+            nxt = text[m.end():m.end() + 3]
+            if not nxt or not re.match(r"[가-힣]", nxt) or nxt.startswith(_KO_OK_AFTER):
+                return True
     return False
 
 
@@ -70,7 +84,10 @@ def match(title: str, watches: list[dict]) -> list[dict]:
         if not w.get("enabled"):
             continue
         a, b = _hit(text, terms_for(w["origin"])), _hit(text, terms_for(w["destination"]))
-        if (a and b) or ((a or b) and FAREISH.search(text) and not _only_country(text, w)):
+        flighty = FLIGHTY_W.search(text)
+        # both ends named, or one end plus clear flight words and a price ("우유 21,600원" is not a flight)
+        if (a and b and (flighty or FAREISH.search(text))) or \
+                ((a or b) and flighty and FAREISH.search(text) and not _only_country(text, w)):
             out.append(w)
     return out
 

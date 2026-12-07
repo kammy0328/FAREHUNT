@@ -2695,6 +2695,10 @@ class App(ctk.CTk):
         self.engine = Engine(self.s, self.db, on_event=lambda k, d: self.events.put((k, d)),
                              icon_path=resource("assets/icon.png"))
         self.sched = Scheduler(self.s, self.db, self.engine)
+        try:
+            self.engine.clean_feed_alerts()
+        except Exception:  # noqa: BLE001
+            pass
         UI["s"] = ctk.ScalingTracker.get_widget_scaling(self)
 
         self.update_info = None

@@ -1299,6 +1299,15 @@ class Engine:
         return msg
 
     # ------------------------------------------------------------------ deal communities
+    def clean_feed_alerts(self):
+        """Remove community alerts that the current (stricter) matching would not have sent."""
+        ws = self.s.watches()
+        regions = self.s.get("explore_regions") or ("KR", "JP")
+        for a in self.db.alerts_of("__feeds__"):
+            title = (a["title"] or "").split(" · ", 1)[-1]
+            if not feeds.match(title, ws) and not feeds.match_origin(title, regions):
+                self.db.delete_alert(a["id"])
+
     def check_feeds(self) -> str:
         """New posts on deal communities that mention a watched route -> alert now and check that watch."""
         ws = self.s.watches()

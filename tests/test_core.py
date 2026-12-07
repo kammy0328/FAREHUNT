@@ -916,3 +916,14 @@ def test_first_day_verdict_and_manual_result(env):
     n0 = len(sent)
     eng.send_check_result(w)
     assert len(sent) == n0 + 1 and "확인 결과" in sent[-1][2]
+
+
+def test_feed_matching_ignores_brands():
+    from farehunt import feeds
+    w = new_watch(origin="SEL", destination="OSA", enabled=True, name="서울 오사카")
+    assert not feeds.match("[서울우유공식몰] 클릭유 1A등급 우유 950ml x 8개(21,600원/무배)", [w])
+    assert not feeds.match("[쿠팡] 오사카 라멘 밀키트 12,900원", [w])
+    assert feeds.match("[제주항공] 인천-오사카 왕복 79,000원", [w])
+    assert feeds.match("서울출발 오사카행 특가 9만원", [w])
+    assert feeds.match("Seoul to Osaka $89 roundtrip", [w])
+    assert feeds.match_origin("[서울우유공식몰] 우유 21,600원") is None
