@@ -900,3 +900,19 @@ def test_blocked_feed_is_paused(env):
     assert calls == ["http://blocked/feed"]
     assert s.get("feed_paused")["http://blocked/feed"]["name"] == "막힌곳"
     assert "feeds" not in db.source_stats(7)    # not counted as a failure
+
+
+def test_first_day_verdict_and_manual_result(env):
+    now = time.time()
+    prior = [{"price": 300000, "ts": now - i * DAY} for i in range(1, 30)]
+    v = detector.evaluate(240000, [], None, 15, 40, prior=prior)
+    assert v.tier == "deal" and "구글 가격 기록" in v.reasons[0]
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    w = new_watch(mode="fixed", date_pairs=[[dep, ret]], include_bag=False, enabled=True)
+    s.set("watches", [w])
+    eng.check_watch(w)
+    n0 = len(sent)
+    eng.send_check_result(w)
+    assert len(sent) == n0 + 1 and "확인 결과" in sent[-1][2]

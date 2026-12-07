@@ -1537,7 +1537,7 @@ class WatchesPage(ctk.CTkFrame):
     def check_all(self):
         ids = [w["id"] for w in self.app.s.watches() if w["enabled"]]
         for wid in ids:
-            self.app.sched.run_now(wid)
+            self.app.sched.run_now(wid, manual=True)
         self.batch |= set(ids)
         self.refresh()
         self.start_busy()
@@ -1783,7 +1783,7 @@ class WatchesPage(ctk.CTkFrame):
         self.refresh()
 
     def _run(self, w):
-        self.app.sched.run_now(w["id"])
+        self.app.sched.run_now(w["id"], manual=True)
         self.refresh()
         self.start_busy()
 
@@ -2064,9 +2064,11 @@ class SettingsPage(ctk.CTkFrame):
         self.v_toast = ctk.BooleanVar(value=s.get("toast", True))
         self.v_auto = ctk.BooleanVar(value=autostart_enabled())
         self.v_min = ctk.BooleanVar(value=s.get("start_minimized", False))
+        self.v_manual = ctk.BooleanVar(value=s.get("notify_manual", True))
         self.v_bar = ctk.BooleanVar(value=s.get("custom_titlebar", True))
         for v, t in ((self.v_toast, "윈도우 알림 띄우기"), (self.v_auto, "윈도우 시작할 때 자동 실행 (트레이로)"),
                      (self.v_min, "실행하면 트레이로 바로 숨기기"),
+                     (self.v_manual, "직접 확인(지금 확인·전체 확인)하면 결과를 텔레그램으로도 받기"),
                      (self.v_bar, "앱 디자인 제목 표시줄 (닫기·최대화 버튼 통합)")):
             ctk.CTkCheckBox(c, text=t, variable=v, font=font(12), fg_color=ACCENT,
                             hover_color=ACCENT_HI).pack(anchor="w", padx=16, pady=(0, 10))
@@ -2110,6 +2112,7 @@ class SettingsPage(ctk.CTkFrame):
             self._msg(str(e), BAD)
             return
         s.set("start_minimized", self.v_min.get())
+        s.set("notify_manual", self.v_manual.get())
         s.set("feeds_enabled", self.v_feeds.get())
         s.set("explore_enabled", self.v_explore.get())
         s.set("explore_origins", [c_ for c_, v_ in self.v_origins.items() if v_.get()] or ["ICN"])

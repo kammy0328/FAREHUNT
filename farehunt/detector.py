@@ -86,10 +86,13 @@ def buy_signal(daily: list[tuple], current: float, days_left: int | None) -> dic
 def evaluate(price: float, history: list[dict], all_time_min: float | None,
              deal_pct: float, mega_pct: float, target: float = 0,
              insights: dict | None = None, window_baseline: float | None = None,
-             min_days: int = 4, expected: float | None = None, days_left: int | None = None) -> Verdict:
+             min_days: int = 4, expected: float | None = None, days_left: int | None = None,
+             prior: list[dict] | None = None) -> Verdict:
     v = Verdict(tier=None)
     base = daily_baseline(history, min_days)
     base_src = "최근 30일 중앙값"
+    if base is None and prior and len(prior) >= 5:          # first days: Google's own price record
+        base, base_src = statistics.median(p["price"] for p in prior), "구글 가격 기록 중앙값"
     if expected:
         base, base_src = expected, f"출발 {days_left}일 전 예상가" if days_left is not None else "예상가"
     if base is None and window_baseline:
@@ -108,7 +111,8 @@ def evaluate(price: float, history: list[dict], all_time_min: float | None,
     if base:
         drop = (1 - price / base) * 100
         v.drop_pct = drop
-        if drop >= mega_pct and (v.all_time_low or base_src not in ("최근 30일 중앙값",) and not base_src.startswith("출발")):
+        if drop >= mega_pct and (v.all_time_low or base_src not in ("최근 30일 중앙값", "구글 가격 기록 중앙값")
+                                 and not base_src.startswith("출발")):
             bump("mega", f"{base_src} 대비 -{drop:.0f}%")
         elif drop >= deal_pct:
             bump("deal", f"{base_src} 대비 -{drop:.0f}%")

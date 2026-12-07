@@ -26,8 +26,11 @@ class Scheduler(threading.Thread):
         self._manual: queue.Queue[str] = queue.Queue()
         self.running_id: str | None = None
         self.pending: list[str] = []   # queued manual checks, for the UI
+        self.manual_ids: set[str] = set()  # checks the user started: also report the result on Telegram
 
-    def run_now(self, watch_id: str):
+    def run_now(self, watch_id: str, manual: bool = False):
+        if manual:
+            self.manual_ids.add(watch_id)
         if watch_id not in self.pending and watch_id != self.running_id:
             self.pending.append(watch_id)
             self._manual.put(watch_id)
@@ -82,6 +85,9 @@ class Scheduler(threading.Thread):
                 w = next((x for x in self.s.watches() if x["id"] == wid), None)
                 if w:
                     self.engine.check_watch(w)
+                    if wid in self.manual_ids and self.s.get("notify_manual", True):
+                        self.engine.send_check_result(w)
+                self.manual_ids.discard(wid)
         finally:
             self.running_id = None
 

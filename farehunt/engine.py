@@ -552,8 +552,10 @@ class Engine:
             ins = insights if not w.get("include_bag") else None  # Google's price level is bag-less
             days_left = (dt.date.fromisoformat(dep) - today()).days
             expected = detector.expected_by_days_left(hist60, dep, days_left)
+            gp = self._google_prior(insights, best)
             v = detector.evaluate(best.price, hist, allmin, self.deal_pct(w), w["mega_pct"],
-                                  w.get("target_price") or 0, ins, expected=expected, days_left=days_left)
+                                  w.get("target_price") or 0, ins, expected=expected, days_left=days_left,
+                                  prior=(gp or {}).get("history"))
             an = detector.anomaly(best.price, hist, detector.daily_baseline(hist), allmin)
             detector.apply_anomaly(v, an)
             if an:
@@ -573,7 +575,7 @@ class Engine:
             if v.tier == "mega":
                 self._confirm_mega(w, v, best, per, dep, ret)
                 detail["flag"] = v.flag
-            detail["gprior"] = self._google_prior(insights, best)
+            detail["gprior"] = gp
             sus = [o for o in offers if o.extra.get("suspect")]
             if sus:
                 cheap = min(sus, key=lambda o: o.price)
@@ -664,6 +666,9 @@ class Engine:
             detail["alts"] = self.alternatives(offers)
             detail["value_pick"] = self._value_pick(offers)
             rt_hist = self.db.history(w["id"], key, "best")
+            if len({int(h["ts"] // 86400) for h in rt_hist}) < 3:
+                # no record yet: the usual price is the window's typical trip (one-way calendar sums) + bags
+                detail["expected"] = window_med + (rt.extra.get("bag") or 0)
             daily = chart.daily_min(rt_hist + [{"price": rt.price, "ts": time.time()}])
             dl = (dt.date.fromisoformat(rt.depart_date) - today()).days if rt.depart_date else None
             detail["signal"] = detector.buy_signal(daily, rt.price, None)
@@ -1496,6 +1501,16 @@ class Engine:
                 + (f"\n📆 {day_txt(d['nearby']['dep'])} → {day_txt(d['nearby']['ret'])} 이면 약 {fmt(d['nearby']['save'])} 더 저렴"
                    if d.get("nearby") else "") + status,
                 cur.get("url"))
+
+    def send_check_result(self, w):
+        """After '지금 확인' / '전체 확인': the watch's current best and verdict, so a check always
+        answers on the phone too (deal alerts still come separately when a deal is found)."""
+        try:
+            line, url = self._watch_line(w)
+        except Exception as e:  # noqa: BLE001
+            self._log(w["id"], "warn", f"확인 결과 전송 실패: {e}")
+            return
+        self._send("🔎 <b>확인 결과</b>\n" + line, url, "최저가 열기" if url else None)
 
     def daily_summary(self) -> str:
         ws = [w for w in self.s.watches() if w.get("enabled")]
