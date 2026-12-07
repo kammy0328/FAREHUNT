@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "FAREHUNT"
-VERSION = "1.9.1"
+VERSION = "1.10.0"
 
 
 def app_dir() -> Path:
@@ -131,6 +131,7 @@ DEFAULT_SETTINGS = {
 
 
 SKY_RESULTS_PER_SEARCH = 25
+SKY_FIXED_EVERY_H = 20     # fixed dates: a fresh Skyscanner search at most this often (unless a deal is hot)
 NEXT_DAY_SKY_RESULTS = 10   # extra search for just-after-midnight returns (few flights)
 APIFY_PER_ROW = 0.0009      # topapi~skyscanner-scraper itinerary row
 APIFY_PER_DAY = 0.001       # calendar price-day row
@@ -167,7 +168,8 @@ def estimate_monthly(w: dict, others: list[dict] | None = None) -> dict:
     rh = w.get("return_hours")
     if rh and int(rh[0]) > int(rh[1]) and not src.get("naver"):   # next-day search falls back to Skyscanner
         per += NEXT_DAY_SKY_RESULTS
-    usd = runs * pairs * per * APIFY_PER_ROW if src.get("skyscanner") else 0
+    sky_runs = min(runs, 30 * 24 / SKY_FIXED_EVERY_H)      # Skyscanner results are reused for a day
+    usd = sky_runs * pairs * per * APIFY_PER_ROW if src.get("skyscanner") else 0
     if src.get("skyscanner") and int(w.get("nearby_days", 2)) > 0 and not calendar_donor(w, others):
         # own one-way calendars around the dates, refreshed once a day in monitor mode (changed days only)
         span = 2 * (len(w.get("date_pairs") or []) * (2 * int(w.get("nearby_days", 2)) + 1))

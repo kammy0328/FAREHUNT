@@ -1,0 +1,143 @@
+"""Deal communities: error fares are usually spotted by people first, within minutes.
+
+Each feed is an RSS/Atom feed or a board's list page. New posts whose title mentions a watched route
+(both ends, or one end plus a fare-ish word) are reported right away and trigger that watch.
+"""
+from __future__ import annotations
+
+import hashlib
+import html as _html
+import re
+import xml.etree.ElementTree as ET
+
+import requests
+
+from . import places
+from .sources.base import UA, SourceError
+
+DEFAULT_FEEDS = [
+    {"name": "Secret Flying", "url": "https://www.secretflying.com/feed/", "enabled": True},
+    {"name": "Fly4free", "url": "https://www.fly4free.com/feed/", "enabled": True},
+    {"name": "뽐뿌게시판", "url": "https://www.ppomppu.co.kr/rss.php?id=ppomppu", "enabled": True},
+    {"name": "해외뽐뿌", "url": "https://www.ppomppu.co.kr/rss.php?id=ppomppu4", "enabled": True},
+    {"name": "클리앙 알뜰구매", "url": "https://www.clien.net/service/board/jirum", "enabled": True},
+]
+
+# extra names people use in posts, by city code
+ALIASES = {
+    "SEL": ["seoul", "서울", "인천", "김포", "icn", "gmp", "incheon", "korea", "한국"],
+    "ICN": ["seoul", "서울", "인천", "icn", "incheon"],
+    "GMP": ["서울", "김포", "gmp", "gimpo"],
+    "OSA": ["osaka", "오사카", "간사이", "kansai", "kix", "itm", "大阪"],
+    "KIX": ["osaka", "오사카", "간사이", "kansai", "kix"],
+    "TYO": ["tokyo", "도쿄", "나리타", "하네다", "nrt", "hnd", "東京"],
+    "FUK": ["fukuoka", "후쿠오카", "fuk", "福岡"],
+    "CTS": ["sapporo", "삿포로", "cts", "札幌"],
+    "OKA": ["okinawa", "오키나와", "oka", "沖縄"],
+    "PUS": ["busan", "부산", "김해", "pus"],
+}
+FAREISH = re.compile(r"(원|₩|\$|usd|krw|jpy|¥|특가|항공|왕복|편도|fare|round.?trip|one.?way|flight|에러|오류)", re.I)
+URGENT = re.compile(r"(error fare|mistake fare|glitch|에러\s?페어|에러\s?운임|오류\s?운임|오발권|가격\s?오류)", re.I)
+
+
+def terms_for(code: str) -> set[str]:
+    code = (code or "").upper()
+    t = {code.lower()}
+    t |= set(ALIASES.get(code, []))
+    p = places.BY_CODE.get(code)
+    if p:
+        t |= {p.name.split()[0].lower(), p.en.lower()}
+    return {x for x in t if len(x) >= 2}
+
+
+def _hit(text: str, terms: set[str]) -> bool:
+    for t in terms:
+        if re.fullmatch(r"[a-z]{3}", t):            # airport codes only as whole words
+            if re.search(rf"\b{t}\b", text):
+                return True
+        elif t in text:
+            return True
+    return False
+
+
+def match(title: str, watches: list[dict]) -> list[dict]:
+    text = title.lower()
+    out = []
+    for w in watches:
+        if not w.get("enabled"):
+            continue
+        a, b = _hit(text, terms_for(w["origin"])), _hit(text, terms_for(w["destination"]))
+        if (a and b) or ((a or b) and FAREISH.search(text) and not _only_country(text, w)):
+            out.append(w)
+    return out
+
+
+def _only_country(text: str, w) -> bool:
+    """'korea'/'한국' alone is too vague to count as the Seoul end."""
+    specific = (terms_for(w["origin"]) | terms_for(w["destination"])) - {"korea", "한국"}
+    return not _hit(text, specific)
+
+
+def is_urgent(title: str) -> bool:
+    return bool(URGENT.search(title))
+
+
+def item_id(item: dict) -> str:
+    return hashlib.sha1((item.get("link") or item["title"]).encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def _clean(s: str) -> str:
+    s = re.sub(r"<[^>]+>", "", s or "")
+    return re.sub(r"\s+", " ", _html.unescape(s)).strip()
+
+
+def parse(content: bytes, url: str) -> list[dict]:
+    head = content[:400].lower()
+    if b"<rss" in head or b"<feed" in head or b"<?xml" in head:
+        try:
+            root = ET.fromstring(content)
+        except ET.ParseError:
+            root = None
+        if root is not None:
+            items = []
+            for it in root.iter():
+                tag = it.tag.split("}")[-1]
+                if tag not in ("item", "entry"):
+                    continue
+                title = link = ""
+                for c in it:
+                    ct = c.tag.split("}")[-1]
+                    if ct == "title":
+                        title = _clean(c.text or "")
+                    elif ct == "link":
+                        link = (c.text or c.get("href") or "").strip()
+                if title:
+                    items.append({"title": title, "link": link})
+            return items
+    # board list page: links to posts of the same board
+    text = content.decode("utf-8", "ignore")
+    path = re.sub(r"^https?://[^/]+", "", url).rstrip("/")
+    items, seen = [], set()
+    for href, body in re.findall(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, re.S):
+        if path and path not in href:
+            continue
+        t = _clean(body)
+        if len(t) < 8 or href in seen or not re.search(r"/\d{4,}", href):
+            continue
+        seen.add(href)
+        link = href if href.startswith("http") else re.match(r"^https?://[^/]+", url).group(0) + href
+        items.append({"title": t, "link": link})
+    return items
+
+
+def fetch(url: str, timeout: int = 20) -> list[dict]:
+    try:
+        r = requests.get(url, timeout=timeout, headers={"User-Agent": UA, "Accept-Language": "ko,en;q=0.8"})
+    except requests.RequestException as e:
+        raise SourceError(f"연결 실패: {e}") from e
+    if r.status_code != 200:
+        raise SourceError(f"HTTP {r.status_code}")
+    items = parse(r.content, url)
+    if not items:
+        raise SourceError("글 목록을 읽지 못했어요")
+    return items

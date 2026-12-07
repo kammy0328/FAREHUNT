@@ -11,6 +11,8 @@ from .engine import Engine
 
 SALES_ID = "__sales__"
 SUMMARY_ID = "__summary__"
+FEEDS_ID = "__feeds__"
+PATROL_ID = "__patrol__"
 
 
 class Scheduler(threading.Thread):
@@ -58,6 +60,16 @@ class Scheduler(threading.Thread):
                 self.engine.check_sales()
                 for hit in self.engine.pop_sale_hits():     # related sale notice -> check that watch now
                     self.run_now(hit)
+            elif wid == FEEDS_ID:
+                self.engine.check_feeds()
+                self.db.log(FEEDS_ID, "ok", "커뮤니티 확인")
+                for hit in self.engine.pop_patrol_hits():
+                    self.run_now(hit)
+            elif wid == PATROL_ID:
+                msg = self.engine.patrol()
+                self.db.log(PATROL_ID, "ok", msg)
+                for hit in self.engine.pop_patrol_hits():
+                    self.run_now(hit)
             elif wid == SUMMARY_ID:
                 try:
                     self.engine.daily_summary()
@@ -84,6 +96,12 @@ class Scheduler(threading.Thread):
                             self._run(w["id"])
                     if self.summary_due():
                         self._run(SUMMARY_ID)
+                    if self.s.get("feeds_enabled", True) and self.due(self.db.last_run(FEEDS_ID),
+                                                                     float(self.s.get("feeds_minutes", 10)) / 60):
+                        self._run(FEEDS_ID)
+                    if self.s.get("patrol_enabled", True) and self.due(self.db.last_run(PATROL_ID),
+                                                                      float(self.s.get("patrol_minutes", 45)) / 60):
+                        self._run(PATROL_ID)
                     if self.s.get("sale_pages") and self.due(self.db.last_run(SALES_ID),
                                                              float(self.s.get("sale_interval_hours", 3))):
                         self._run(SALES_ID)

@@ -1,0 +1,46 @@
+name: cloud patrol
+
+# Every 30 minutes (GitHub may start scheduled runs a few minutes late).
+# Does nothing until the PATROL_CONFIG secret is added (see the app: 설정 -> 클라우드 순찰).
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: patrol
+  cancel-in-progress: false
+
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check configuration
+        id: cfg
+        env:
+          PATROL_CONFIG: ${{ secrets.PATROL_CONFIG }}
+        run: |
+          if [ -z "$PATROL_CONFIG" ]; then echo "on=false" >> "$GITHUB_OUTPUT"; else echo "on=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-python@v5
+        if: steps.cfg.outputs.on == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install
+        if: steps.cfg.outputs.on == 'true'
+        run: pip install requests selenium
+      - name: Restore state
+        if: steps.cfg.outputs.on == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .patrol_state.json
+          key: patrol-state-${{ github.run_id }}
+          restore-keys: patrol-state-
+      - name: Patrol
+        if: steps.cfg.outputs.on == 'true'
+        env:
+          PATROL_CONFIG: ${{ secrets.PATROL_CONFIG }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m farehunt.cloud_patrol

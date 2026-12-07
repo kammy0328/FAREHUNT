@@ -12,7 +12,7 @@ _FUK = [{"code": "KKJ", "name": "기타큐슈", "ground": 14000, "note": "후쿠
 
 ALT = {
     "SEL": _SEOUL, "ICN": _SEOUL, "GMP": _SEOUL,
-    "OSA": _OSAKA, "KIX": _OSAKA,
+    "KIX": _OSAKA,      # OSA searches already include Kobe (Naver: KIX, ITM, UKB)
     "TYO": _TOKYO, "NRT": _TOKYO, "HND": _TOKYO,
     "FUK": _FUK,
 }

@@ -1836,6 +1836,8 @@ class AlertsPage(ctk.CTkFrame):
             c.destroy()
         names = {w["id"]: w["name"] for w in self.app.s.watches()}
         names[SALES_ID] = "특가 공지"
+        names["__feeds__"] = "커뮤니티"
+        names["__patrol__"] = "순찰"
         if self.tab.get() == "알림":
             rows = self.app.db.recent_alerts(150)
             if not rows:
@@ -1911,6 +1913,31 @@ class SettingsPage(ctk.CTkFrame):
         Btn(f, "지금 요약 보내기", lambda: (app.sched.run_now("__summary__"), self._msg("요약을 보내는 중이에요")),
             width=130).pack(side="left", padx=12)
 
+        from . import feeds as _feeds
+        c = section("에러페어 빠른 감시", "커뮤니티(" + ", ".join(f["name"] for f in (s.get("feeds") or _feeds.DEFAULT_FEEDS))
+                    + ")에 감시 중인 노선 글이 올라오면 바로 알려요. 네이버 빠른 순찰은 무료로 날짜를 짧게 다시 확인해서, "
+                    "가격이 8% 넘게 떨어졌으면 전체 확인을 바로 시작해요. Apify·구글 사용량은 늘지 않아요.")
+        f = ctk.CTkFrame(c, fg_color="transparent")
+        f.pack(fill="x", padx=16, pady=(0, 12))
+        self.v_feeds = ctk.BooleanVar(value=s.get("feeds_enabled", True))
+        self.v_patrol = ctk.BooleanVar(value=s.get("patrol_enabled", True))
+        ctk.CTkCheckBox(f, text="커뮤니티 감시 (10분마다)", variable=self.v_feeds, font=font(12), fg_color=ACCENT,
+                        hover_color=ACCENT_HI).pack(side="left")
+        ctk.CTkCheckBox(f, text="네이버 빠른 순찰 (45분마다)", variable=self.v_patrol, font=font(12), fg_color=ACCENT,
+                        hover_color=ACCENT_HI).pack(side="left", padx=(18, 0))
+
+        c = section("클라우드 순찰 (PC가 꺼져 있어도)",
+                    "GitHub가 30분마다 커뮤니티와 네이버를 확인해서 텔레그램으로 알려요. 무료예요. 처음 한 번만 설정하면 돼요: "
+                    "① '설정값 복사' → ② 'GitHub 비밀값 열기'에서 이름 PATROL_CONFIG 로 붙여넣기 → "
+                    "③ 같은 곳에 TELEGRAM_TOKEN(봇 토큰), TELEGRAM_CHAT_ID(Chat ID)도 추가. 감시를 바꾸면 ①②를 다시 해 주세요.")
+        f = ctk.CTkFrame(c, fg_color="transparent")
+        f.pack(fill="x", padx=16, pady=(0, 12))
+        Btn(f, "① 설정값 복사", self._copy_patrol, width=130).pack(side="left")
+        Btn(f, "② GitHub 비밀값 열기", lambda: webbrowser.open(
+            "https://github.com/kammy0328/FAREHUNT/settings/secrets/actions"), width=160).pack(side="left", padx=10)
+        Btn(f, "실행 기록 보기", lambda: webbrowser.open(
+            "https://github.com/kammy0328/FAREHUNT/actions/workflows/patrol.yml"), width=120).pack(side="left")
+
         c = section("위탁수하물 요금표", "1인·편도·첫 번째 위탁수하물 사전 구매 요금(원). 0이면 운임에 포함. 2026년 가을 일본 노선 기준이라 "
                     "가끔 항공사 홈페이지에서 확인해 고쳐주세요. 목록에 없는 항공사는 40,000원으로 추정해요.")
         from .baggage import table_to_text
@@ -1969,6 +1996,8 @@ class SettingsPage(ctk.CTkFrame):
             self._msg(str(e), BAD)
             return
         s.set("start_minimized", self.v_min.get())
+        s.set("feeds_enabled", self.v_feeds.get())
+        s.set("patrol_enabled", self.v_patrol.get())
         if self.v_bar.get() != s.get("custom_titlebar", True):
             s.set("custom_titlebar", self.v_bar.get())
             self._msg("제목 표시줄은 다시 실행하면 바뀌어요", MUTED)
@@ -1993,6 +2022,17 @@ class SettingsPage(ctk.CTkFrame):
             except Exception as e:
                 self.after(0, lambda e=e: self._msg(f"{fail}: {e}", BAD))
         threading.Thread(target=run, daemon=True).start()
+
+    def _copy_patrol(self):
+        """Watches as JSON for the PATROL_CONFIG secret: routes, dates and conditions only (no keys)."""
+        keep = ("id", "name", "mode", "origin", "destination", "date_pairs", "outbound_hours", "return_hours",
+                "include_bag", "nonstop_only", "enabled", "flex_days_ahead", "flex_trip_min", "flex_trip_max")
+        cfg = {"watches": [{k: w[k] for k in keep if k in w} for w in self.app.s.watches() if w.get("enabled")]}
+        if self.app.s.get("feeds"):
+            cfg["feeds"] = self.app.s.get("feeds")
+        self.clipboard_clear()
+        self.clipboard_append(json.dumps(cfg, ensure_ascii=False))
+        self._msg("복사했어요. GitHub 비밀값 PATROL_CONFIG 에 붙여넣어 주세요", GOOD)
 
     def _serp_check(self):
         key = self.e_serp.get().strip()
@@ -2163,7 +2203,7 @@ class PriceCalendar(ctk.CTkToplevel):
 class StatusPage(ctk.CTkFrame):
     """One place to see whether everything works: app version / update, each source's success rate,
     API usage, and when each watch was / will be checked."""
-    SOURCES = [("google", "구글 항공편"), ("skyscanner", "스카이스캐너"), ("naver", "네이버 항공권"), ("sales", "특가 공지 페이지")]
+    SOURCES = [("google", "구글 항공편"), ("skyscanner", "스카이스캐너"), ("naver", "네이버 항공권"), ("sales", "특가 공지 페이지"), ("feeds", "커뮤니티")]
 
     def __init__(self, app):
         super().__init__(app.main, fg_color=BG)

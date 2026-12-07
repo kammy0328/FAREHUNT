@@ -692,12 +692,13 @@ def test_drop_probability_and_weekday():
 def test_alt_airports_and_sale_link(env):
     s, db, fake, eng, sent, opened = env
     from farehunt import alt_airports
-    assert [c[1] for c in alt_airports.combos("SEL", "OSA")][0] == "UKB"
+    assert [c[1] for c in alt_airports.combos("SEL", "KIX")][0] == "UKB"
+    assert [c[0] for c in alt_airports.combos("SEL", "OSA")] == ["CJJ"]       # OSA already covers Kobe
     dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
     ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
     w = new_watch(origin="SEL", destination="OSA", mode="fixed", date_pairs=[[dep, ret]], include_bag=False,
                   sources={"naver": True})
-    fake.naver = lambda w_, d, r: [Offer("naver", 150000 if "UKB" in (w_["origin"], w_["destination"]) else 260000,
+    fake.naver = lambda w_, d, r: [Offer("naver", 150000 if {"UKB", "CJJ"} & {w_["origin"], w_["destination"]} else 260000,
                                          d, r, url="n")]
     alt = eng._alt_airport(w, dep, ret, 260000)
     assert alt and alt["code"] in ("UKB", "CJJ") and alt["save"] > 0
@@ -758,3 +759,28 @@ def test_scorecard_and_party(env):
     pt = eng._party_check(w, best, dep, ret)
     assert pt["n"] == 2 and pt["diff"] == 30000
     assert eng._party_check(dict(w, party_size=0), best, dep, ret) is None
+
+
+def test_feeds_and_patrol(env):
+    from farehunt import feeds
+    w = new_watch(origin="SEL", destination="OSA", enabled=True, name="서울 오사카")
+    assert feeds.match("[제주항공] 인천-오사카 왕복 79,000원", [w])
+    assert feeds.match("Seoul, South Korea to Osaka, Japan for only $89 roundtrip", [w])
+    assert not feeds.match("오사카 맛집 추천", [w])                       # no fare-ish word, one end only
+    assert not feeds.match("[Amazon.jp] SSD 1TB (jpy 20,908)", [w])
+    assert feeds.is_urgent("ERROR FARE: Seoul to Osaka $60")
+    rss = b'<?xml version="1.0"?><rss version="2.0"><channel><item><title>A to B $1</title><link>http://x/1</link></item></channel></rss>'
+    assert feeds.parse(rss, "http://x/feed") == [{"title": "A to B $1", "link": "http://x/1"}]
+    page = b'<a href="/service/board/jirum/1234567">[\xed\x95\xad\xea\xb3\xb5] \xec\x9d\xb8\xec\xb2\x9c-\xec\x98\xa4\xec\x82\xac\xec\xb9\xb4 79,000\xec\x9b\x90</a>'
+    items = feeds.parse(page, "https://www.clien.net/service/board/jirum")
+    assert items and items[0]["link"].startswith("https://www.clien.net/service/board/jirum/1234567")
+    # patrol: Naver shows 20% under the last confirmed best -> full check requested
+    s, db, fake, eng, sent, opened = env
+    dep = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    ret = (dt.date.today() + dt.timedelta(days=34)).isoformat()
+    fw = new_watch(mode="fixed", date_pairs=[[dep, ret]], include_bag=False, sources={"naver": True}, enabled=True)
+    s.set("watches", [fw])
+    db.add_obs(fw["id"], f"{dep}|{ret}", "best", 300000, dep, ret, "u")
+    fake.naver = lambda w_, d, r: [Offer("naver", 240000, d, r, url="n")]
+    eng.patrol()
+    assert eng.pop_patrol_hits() == [fw["id"]]

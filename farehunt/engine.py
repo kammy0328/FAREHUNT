@@ -9,8 +9,8 @@ import time
 import traceback
 from typing import Callable
 
-from . import airlines, alt_airports, places, baggage, chart, detector, links, notify, value
-from .config import calendar_donor, NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
+from . import airlines, alt_airports, places, baggage, chart, detector, feeds, links, notify, value
+from .config import calendar_donor, SKY_FIXED_EVERY_H, NEXT_DAY_SKY_RESULTS, SKY_RESULTS_PER_SEARCH, Settings
 from .db import DB
 from .sources import google, naver, sales, skyscanner
 from .sources.base import Offer, SourceError, passes_time_filter
@@ -143,6 +143,28 @@ class Engine:
         self.sale_hits: set[str] = set()           # watches to check right away after a related sale notice
         self._alt_cache: dict[tuple, tuple[float, dict | None]] = {}
         self._party_cache: dict[tuple, tuple[float, dict | None]] = {}
+        self._sky_cache: dict[tuple, tuple[float, list]] = {}     # fixed dates: Skyscanner reused for a day
+        self._apify_cache: tuple[float, float | None] = (0.0, None)
+        self.patrol_hits: set[str] = set()
+
+    APIFY_BUDGET = 5.0
+
+    def apify_spare(self) -> bool:
+        """True when this month's Apify spending is comfortably below an even pace toward $5,
+        so optional extra checks (more frequent calendars) can run. Unknown counts as no."""
+        ts, spent = self._apify_cache
+        if time.time() - ts > 6 * 3600:
+            try:
+                spent = self.src.apify_usage()
+            except Exception:  # noqa: BLE001
+                spent = None
+            self._apify_cache = (time.time(), spent)
+        if spent is None:
+            return False
+        t = dt.date.today()
+        nxt = (t.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
+        frac = t.day / (nxt - dt.timedelta(days=1)).day
+        return spent < self.APIFY_BUDGET * frac * 0.8 and spent < self.APIFY_BUDGET * 0.85
 
     GOOGLE_RESERVE = 80   # extra Google searches (one-way combos, re-checks, faster checks) only above this
 
@@ -170,6 +192,16 @@ class Engine:
         except Exception as e:
             self.db.log(None, "warn", f"텔레그램 전송 실패: {e}")
             return False
+
+    def _urgent(self, text, url=None, button="예약 페이지 열기", buttons=None):
+        """Error fare: two more Telegram pings a minute apart, and an alarm sound on the PC."""
+        import threading
+        for i in (1, 2):
+            tm = threading.Timer(60 * i, lambda: self._send("🚨 다시 알림\n" + text, url, button, buttons))
+            tm.daemon = True
+            tm.start()
+        if self.s.get("toast", True):
+            threading.Thread(target=notify.alarm, daemon=True).start()
 
     def _fault(self, key: str, title: str, detail: str):
         """Something keeps failing: tell the user (at most once a day per problem)."""
@@ -257,11 +289,19 @@ class Engine:
         for key in ("google", "skyscanner", "naver"):
             if not srcs.get(key):
                 continue
+            ck = (w["id"], w["origin"], w["destination"], dep, ret)
+            if key == "skyscanner" and w.get("mode") == "fixed" and self.hot_until.get(w["id"], 0) < time.time():
+                ts, cached = self._sky_cache.get(ck, (0, None))
+                if cached is not None and time.time() - ts < SKY_FIXED_EVERY_H * 3600:
+                    offers += [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in cached]   # reuse, saves Apify
+                    continue
             try:
                 if key == "google":
                     o, insights = self.src.google(w, dep, ret)
                 else:
                     o = getattr(self.src, key)(w, dep, ret)
+                if key == "skyscanner" and w.get("mode") == "fixed":
+                    self._sky_cache[ck] = (time.time(), [Offer(**{**x.__dict__, "extra": dict(x.extra)}) for x in o])
                 o = [x for x in o if passes_time_filter(x, oh, rh)]
                 if w["nonstop_only"]:
                     o = [x for x in o if not x.stops]
@@ -421,6 +461,8 @@ class Engine:
         self.db.add_alert(w["id"], key, verdict.tier, best.price, title, text, best.url)
         self.on_event("alert", {"watch_id": w["id"], "tier": verdict.tier, "title": title, "url": best.url})
         self._send(text, buttons=buttons)
+        if verdict.flag == "error" and mega:
+            self._urgent(text, buttons=buttons)
         if self.s.get("toast", True):
             try:
                 notify.toast(title, plain, best.url, self.icon_path)
@@ -853,6 +895,8 @@ class Engine:
                 factor *= 1.3
         if self.hot_until.get(w["id"], 0) > time.time():
             factor *= 0.5                      # just dropped / related sale notice: look again sooner
+        elif w["mode"] == "flex" and w.get("sources", {}).get("skyscanner") and self.apify_spare():
+            factor *= 0.5                      # Apify money to spare this month: refresh the calendar twice as often
         if factor < 1 and w.get("sources", {}).get("google") and not self.google_spare():
             factor = 1.0                       # don't burn the free Google quota faster
         return round(min(max(base * factor, max(3.0, base * 0.5)), base * 2), 1)
@@ -967,6 +1011,109 @@ class Engine:
         msg = f"특가 페이지 확인 완료, 새 공지 {found}건"
         self._log("__sales__", "ok", msg)
         return msg
+
+    # ------------------------------------------------------------------ deal communities
+    def check_feeds(self) -> str:
+        """New posts on deal communities that mention a watched route -> alert now and check that watch."""
+        ws = self.s.watches()
+        found = 0
+        for fd in self.s.get("feeds") or feeds.DEFAULT_FEEDS:
+            if not fd.get("enabled", True):
+                continue
+            url = fd["url"]
+            try:
+                items = feeds.fetch(url)
+                self.db.add_source_event("feeds", True)
+            except SourceError as e:
+                self.db.add_source_event("feeds", False, f"{fd['name']}: {e}")
+                continue
+            known = self.db.sale_known(url)
+            ids = {feeds.item_id(it): it for it in items}
+            self.db.sale_mark(url, list(ids))
+            if not known:                         # first look: remember what is there, report nothing
+                continue
+            for iid, it in ids.items():
+                if iid in known:
+                    continue
+                hits = feeds.match(it["title"], ws)
+                if not hits:
+                    continue
+                found += 1
+                urgent = feeds.is_urgent(it["title"])
+                for w_ in hits:
+                    self.patrol_hits.add(w_["id"])
+                    self.hot_until[w_["id"]] = time.time() + 24 * 3600
+                head = "🚨 <b>에러페어 제보</b>" if urgent else "🛰 <b>커뮤니티 특가 포착</b>"
+                text = (f"{head} · {html.escape(fd['name'])}\n{html.escape(it['title'])}\n\n"
+                        f"🔎 바로 확인: " + ", ".join(html.escape(w_["name"]) for w_ in hits))
+                title = f"커뮤니티 특가 · {it['title'][:60]}"
+                self.db.add_alert("__feeds__", iid, "mega" if urgent else "sale", None, title, text, it.get("link"))
+                self.on_event("alert", {"watch_id": "__feeds__", "tier": "sale", "title": title, "url": it.get("link")})
+                self._send(text, it.get("link"), "글 열기")
+                if urgent:
+                    self._urgent(text, it.get("link"), "글 열기")
+                if self.s.get("toast", True):
+                    try:
+                        notify.toast(title, it["title"], it.get("link"), self.icon_path)
+                    except Exception:  # noqa: BLE001
+                        pass
+        msg = f"커뮤니티 확인 완료, 관련 글 {found}건"
+        self._log("__feeds__", "ok", msg)
+        return msg
+
+    # ------------------------------------------------------------------ quick patrol (free)
+    PATROL_DROP = 0.92      # 8% under the last confirmed best -> run the full check now
+
+    def patrol(self) -> str:
+        """Between full checks: a quick Naver look (free) at each watch's dates. A price clearly under
+        the last confirmed best, or an anomaly, triggers the full check (with all sites and confirmation)."""
+        hits = []
+        t = today().isoformat()
+        for w in self.s.watches():
+            if not w.get("enabled") or not w.get("sources", {}).get("naver"):
+                continue
+            pairs = []
+            if w["mode"] == "fixed":
+                pairs = [(p[0], p[1] if len(p) > 1 else "") for p in w.get("date_pairs", []) if p and p[0] > t]
+            else:
+                out, back = self.db.calendar(w["id"], "out"), self.db.calendar(w["id"], "back")
+                grid = detector.round_trip_grid(out, back, w["flex_trip_min"], w["flex_trip_max"])
+                pairs = [(d, g["ret"]) for d, g in sorted(grid.items(), key=lambda kv: kv[1]["price"]) if d > t][:2]
+            for dep, ret in pairs:
+                try:
+                    o = self.src.naver(w, dep, ret)
+                    self._track(w, "naver", True)
+                except SourceError as e:
+                    self._track(w, "naver", False, str(e))
+                    continue
+                o = [x for x in o if passes_time_filter(x, w.get("outbound_hours"), w.get("return_hours"))]
+                if w["nonstop_only"]:
+                    o = [x for x in o if not x.stops]
+                self._apply_bags(w, o)
+                best = self._best(o)
+                if not best:
+                    continue
+                if w["mode"] == "fixed":
+                    key = f"{dep}|{ret}" + ("|bag" if w.get("include_bag") else "")
+                    hist = self.db.history(w["id"], key, "best")
+                else:
+                    last = self.db.latest_best(w["id"], "best")
+                    hist = self.db.history(w["id"], last["key"], "best") if last else []
+                if not hist:
+                    continue
+                ref = hist[-1]["price"]
+                an = detector.anomaly(best.price, hist, detector.daily_baseline(hist), min(h["price"] for h in hist))
+                if best.price <= ref * self.PATROL_DROP or an:
+                    hits.append(w)
+                    self.patrol_hits.add(w["id"])
+                    self.hot_until[w["id"]] = time.time() + 12 * 3600
+                    self._log(w["id"], "ok", f"순찰: {day_txt(dep)} 네이버 {fmt(best.price)} (직전 {fmt(ref)}) → 전체 확인")
+                    break
+        return f"순찰 완료, 전체 확인 {len(hits)}건"
+
+    def pop_patrol_hits(self) -> list[str]:
+        ids, self.patrol_hits = list(self.patrol_hits), set()
+        return ids
 
     def watches_for_sale(self, lines: list[str]) -> list[dict]:
         """Enabled watches whose route (city, airport code, English name, or a foreign country) appears

@@ -77,3 +77,18 @@ def toast(title: str, message: str, url: str | None = None, icon_path: str | Non
 def open_url(url: str) -> None:
     if url:
         webbrowser.open(url, new=2)
+
+
+def alarm(seconds: int = 15) -> None:
+    """Repeat a Windows alert sound for a few seconds (error fares)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import time
+        import winsound
+        end = time.time() + seconds
+        while time.time() < end:
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            time.sleep(1.2)
+    except Exception:  # noqa: BLE001
+        pass
