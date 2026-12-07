@@ -15,8 +15,11 @@ import requests
 from . import places
 from .sources.base import UA, SourceError
 
+class Blocked(SourceError):
+    """The site refuses automated access. That is respected: the feed is paused, not retried around."""
+
+
 DEFAULT_FEEDS = [
-    {"name": "Secret Flying", "url": "https://www.secretflying.com/feed/", "enabled": True},
     {"name": "Fly4free", "url": "https://www.fly4free.com/feed/", "enabled": True},
     {"name": "뽐뿌게시판", "url": "https://www.ppomppu.co.kr/rss.php?id=ppomppu", "enabled": True},
     {"name": "해외뽐뿌", "url": "https://www.ppomppu.co.kr/rss.php?id=ppomppu4", "enabled": True},
@@ -135,6 +138,8 @@ def fetch(url: str, timeout: int = 20) -> list[dict]:
         r = requests.get(url, timeout=timeout, headers={"User-Agent": UA, "Accept-Language": "ko,en;q=0.8"})
     except requests.RequestException as e:
         raise SourceError(f"연결 실패: {e}") from e
+    if r.status_code in (401, 403, 429):
+        raise Blocked(f"HTTP {r.status_code}")
     if r.status_code != 200:
         raise SourceError(f"HTTP {r.status_code}")
     items = parse(r.content, url)

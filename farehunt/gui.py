@@ -778,6 +778,9 @@ def canvas_tween(cv, item, opt, start, to, ms=130):
     step()
 
 
+_CHART_CACHE: dict = {}
+
+
 class CardCanvas:
     def __init__(self, page, parent, w, width):
         self.page, self.app, self.w = page, page.app, w
@@ -1277,9 +1280,15 @@ class CardCanvas:
     def _chart(self, x, y, top, W, pad, narrow, chart_w, chart_h, series):
         from . import chart
         w, page = self.w, self.page
-        img = chart.render(series, size=(380, 160), compact=True, bg=(21, 23, 28), tr=chart_tr(),
-                           scale=max(2, round(UI["s"] * 2)))
-        photo = ImageTk.PhotoImage(img.resize((chart_w, chart_h), Image.LANCZOS))
+        key = (w["id"], repr(series), i18n.lang(), chart_w, chart_h, UI["s"])
+        photo = _CHART_CACHE.get(key)
+        if photo is None:
+            img = chart.render(series, size=(380, 160), compact=True, bg=(21, 23, 28), tr=chart_tr(),
+                               scale=max(2, round(UI["s"] * 2)))
+            photo = ImageTk.PhotoImage(img.resize((chart_w, chart_h), Image.LANCZOS))
+            if len(_CHART_CACHE) > 24:
+                _CHART_CACHE.clear()
+            _CHART_CACHE[key] = photo
         page._imgs.append(photo)
         cx0 = x if narrow else W - pad - chart_w
         cy0 = y + px(14) if narrow else top
@@ -1493,14 +1502,34 @@ class WatchesPage(ctk.CTkFrame):
     def _on_resize(self, e):
         if self._resize_job:
             self.after_cancel(self._resize_job)
-        self._resize_job = self.after(250, lambda: self._apply_width(e.width))
+        self._resize_job = self.after(180, lambda: self._apply_width(self.winfo_width()))
 
     def _apply_width(self, width):
+        if getattr(self.app, "resizing", False):          # still dragging the window edge: wait for release
+            self._resize_job = self.after(120, lambda: self._apply_width(self.winfo_width()))
+            return
+        self._resize_job = None
         narrow = width < px(self.NARROW)
         wrap = max(width - 160, 400)
-        if narrow != self.narrow or abs(wrap - self.wrap) > 24:
+        if narrow != self.narrow or abs(wrap - self.wrap) > 8:
             self.narrow, self.wrap = narrow, wrap
-            self.refresh()
+            self.relayout()
+
+    def relayout(self):
+        """Width changed: redraw the existing card canvases at the new width (cheap, no flicker)."""
+        cards = getattr(self, "_cards", [])
+        if not cards:
+            return self.refresh()
+        width = self.list._parent_canvas.winfo_width() - px(24)
+        if width < 200:
+            width = self.winfo_width() - px(64)
+        for card in cards:
+            if not card.cv.winfo_exists():
+                return self.refresh()
+            card.cv.delete("all")
+            card.W, card.n = max(int(width), px(380)), 0
+            card.cv.configure(width=card.W)
+            card.draw()
 
     def add(self):
         WatchEditor(self.app, new_watch())
@@ -1550,6 +1579,7 @@ class WatchesPage(ctk.CTkFrame):
         for c in self.list.winfo_children():
             c.destroy()
         self._imgs = []
+        self._cards = []
         ws = self.app.s.watches()
         tot_g = sum(estimate_monthly(w, ws)["google"] for w in ws if w["enabled"])
         if self.app.s.get("explore_enabled", True):
@@ -1742,8 +1772,10 @@ class WatchesPage(ctk.CTkFrame):
         width = self.list._parent_canvas.winfo_width() - px(24)
         if width < 200:
             width = self.winfo_width() - px(64)
-        cv = CardCanvas(self, self.list, w, width).draw()
+        card = CardCanvas(self, self.list, w, width)
+        cv = card.draw()
         cv.pack(fill="x", padx=px(12), pady=px(8))
+        self._cards.append(card)
 
     def _toggle(self, w):
         w["enabled"] = not w["enabled"]
@@ -2351,6 +2383,12 @@ class StatusPage(ctk.CTkFrame):
                 T(e, f"최근 오류 {ago(d['last_err_ts'])} · {d['last_err'][:140]}", 9, WARN if rate >= 60 else BAD,
                   bg=CARD, wraplength=px(720)).pack(anchor="w", padx=px((10, 0)))
 
+        paused = {u: p_ for u, p_ in (app.s.get("feed_paused") or {}).items() if p_.get("until", 0) > time.time()}
+        if paused:
+            T(box, "쉬는 중: " + ", ".join(p_["name"] for p_ in paused.values())
+                   + " · 자동 접속을 허용하지 않는 사이트라 7일마다 한 번만 다시 확인해요 (오류 아님)",
+              9, FAINT, bg=CARD, wraplength=px(720)).pack(anchor="w", padx=px(16), pady=px((0, 10)))
+
         # ---- usage
         box = self._section("API 사용량")
         self.l_use = T(box, "확인 중...", 10, MUTED, bg=CARD)
@@ -2725,6 +2763,7 @@ class App(ctk.CTk):
             f.place(**place)
             f.bind("<ButtonPress-1>", lambda e, ed=edge: self._resize_start(e, ed))
             f.bind("<B1-Motion>", self._resize_move)
+            f.bind("<ButtonRelease-1>", self._resize_end)
             self._grips.append(f)
 
     def _raise_grips(self):
@@ -2753,10 +2792,31 @@ class App(ctk.CTk):
             x0, y0 = e.x_root, e.y_root
         self._geo(f"+{wx + e.x_root - x0}+{wy + e.y_root - y0}")
 
+    def _resize_end(self, _e=None):
+        self.resizing = False
+
     def _resize_start(self, e, edge):
+        self.resizing = True
+        self._rs_pending = None
         self._rs = (edge, e.x_root, e.y_root, self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height())
 
     def _resize_move(self, e):
+        # apply at most once per frame: Windows sends far more motion events than can be laid out
+        first = getattr(self, "_rs_pending", None) is None
+        self._rs_pending = (e.x_root, e.y_root)
+        if first:
+            self.after(16, self._resize_apply)
+
+    def _resize_apply(self):
+        pend, self._rs_pending = self._rs_pending, None
+        if not pend:
+            return
+
+        class _E:
+            x_root, y_root = pend
+        self._resize_now(_E)
+
+    def _resize_now(self, e):
         edge, x0, y0, wx, wy, ww, wh = self._rs
         dx, dy = e.x_root - x0, e.y_root - y0
         mw, mh = px(900), px(600)

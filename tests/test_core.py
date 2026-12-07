@@ -879,3 +879,24 @@ def test_drop_hours_and_sale_seasons(env):
     db.add_sale_event("제주항공", "feeds", "x")
     db.add_sale_event("제주항공", "feeds", "y")                          # same day: stored once
     assert len(db.sale_events()["제주항공"]) == 1
+
+
+def test_blocked_feed_is_paused(env):
+    from farehunt import feeds
+    s, db, fake, eng, sent, opened = env
+    s.set("feeds", [{"name": "막힌곳", "url": "http://blocked/feed", "enabled": True}])
+    calls = []
+
+    def fetch(url, timeout=20):
+        calls.append(url)
+        raise feeds.Blocked("HTTP 403")
+    orig = feeds.fetch
+    feeds.fetch = fetch
+    try:
+        eng.check_feeds()
+        eng.check_feeds()                       # paused: not requested again
+    finally:
+        feeds.fetch = orig
+    assert calls == ["http://blocked/feed"]
+    assert s.get("feed_paused")["http://blocked/feed"]["name"] == "막힌곳"
+    assert "feeds" not in db.source_stats(7)    # not counted as a failure

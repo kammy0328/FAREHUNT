@@ -1221,13 +1221,22 @@ class Engine:
         """New posts on deal communities that mention a watched route -> alert now and check that watch."""
         ws = self.s.watches()
         found = 0
+        paused = dict(self.s.get("feed_paused") or {})
         for fd in self.s.get("feeds") or feeds.DEFAULT_FEEDS:
             if not fd.get("enabled", True):
                 continue
             url = fd["url"]
+            if paused.get(url, {}).get("until", 0) > time.time():
+                continue
             try:
                 items = feeds.fetch(url)
                 self.db.add_source_event("feeds", True)
+                paused.pop(url, None)
+            except feeds.Blocked as e:
+                # the site does not allow automated readers: leave it alone for a week, not an error
+                paused[url] = {"until": time.time() + 7 * 86400, "name": fd["name"], "why": str(e)}
+                self._log("__feeds__", "ok", f"{fd['name']}: 자동 접속을 허용하지 않아 7일 쉬어요 ({e})")
+                continue
             except SourceError as e:
                 self.db.add_source_event("feeds", False, f"{fd['name']}: {e}")
                 continue
@@ -1268,6 +1277,7 @@ class Engine:
                         notify.toast(title, it["title"], it.get("link"), self.icon_path)
                     except Exception:  # noqa: BLE001
                         pass
+        self.s.set("feed_paused", paused)
         msg = f"커뮤니티 확인 완료, 관련 글 {found}건"
         self._log("__feeds__", "ok", msg)
         return msg
