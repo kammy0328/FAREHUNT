@@ -191,13 +191,24 @@ class Engine:
         self.db.log(wid, level, msg)
         self.on_event("log", {"watch_id": wid, "level": level, "message": msg})
 
+    def telegram_ready(self) -> bool:
+        return bool((self.s.get("telegram_token") or "").strip() and str(self.s.get("telegram_chat_id") or "").strip())
+
     def _send(self, text, url=None, button="예약 페이지 열기", buttons=None):
+        if not self.telegram_ready():
+            # never silently drop a message: make the missing setup visible on the status page and in the app
+            self.db.add_source_event("telegram", False, "봇 토큰이나 Chat ID가 비어 있어서 보내지 못했어요")
+            self.on_event("telegram_missing", {})
+            return False
         try:
-            notify.telegram_send(self.s.get("telegram_token"), self.s.get("telegram_chat_id"), text, url, button,
-                                 buttons=buttons)
+            notify.telegram_send(self.s.get("telegram_token").strip(), str(self.s.get("telegram_chat_id")).strip(),
+                                 text, url, button, buttons=buttons)
+            self.db.add_source_event("telegram", True)
             return True
         except Exception as e:
             self.db.log(None, "warn", f"텔레그램 전송 실패: {e}")
+            self.db.add_source_event("telegram", False, str(e))
+            self.on_event("telegram_failed", {"error": str(e)})
             return False
 
     def _urgent(self, text, url=None, button="예약 페이지 열기", buttons=None):
@@ -1510,7 +1521,8 @@ class Engine:
         except Exception as e:  # noqa: BLE001
             self._log(w["id"], "warn", f"확인 결과 전송 실패: {e}")
             return
-        self._send("🔎 <b>확인 결과</b>\n" + line, url, "최저가 열기" if url else None)
+        if self._send("🔎 <b>확인 결과</b>\n" + line, url, "최저가 열기" if url else None):
+            self._log(w["id"], "ok", "확인 결과를 텔레그램으로 보냈어요")
 
     def daily_summary(self) -> str:
         ws = [w for w in self.s.watches() if w.get("enabled")]

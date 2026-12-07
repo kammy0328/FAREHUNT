@@ -1586,6 +1586,9 @@ class WatchesPage(ctk.CTkFrame):
             tot_g += int(30 * 24 / float(self.app.s.get("explore_hours", 24)))
         tot_a = sum(estimate_monthly(w, ws)["apify_usd"] for w in ws if w["enabled"])
         over = tot_g > SERPAPI_FREE or tot_a > 5
+        if not self.app.engine.telegram_ready():
+            label(self.list, "텔레그램이 설정되지 않아서 알림이 가지 않아요. 설정 → 텔레그램 알림에서 봇 토큰과 Chat ID를 넣고 "
+                             "'테스트 전송'을 눌러 주세요.", 12, WARN, wraplength=700, justify="left").pack(anchor="w", padx=16, pady=(8, 4))
         self.l_usage.configure(
             text=f"감시 {sum(1 for w in ws if w['enabled'])}개 실행 중  ·  예상 월 사용량 구글 {tot_g}/{SERPAPI_FREE}회, Apify ${tot_a:.2f}/$5"
                  + self.app.fx_text(),
@@ -2322,7 +2325,8 @@ class PriceCalendar(ctk.CTkToplevel):
 class StatusPage(ctk.CTkFrame):
     """One place to see whether everything works: app version / update, each source's success rate,
     API usage, and when each watch was / will be checked."""
-    SOURCES = [("google", "구글 항공편"), ("skyscanner", "스카이스캐너"), ("naver", "네이버 항공권"), ("sales", "특가 공지 페이지"), ("feeds", "커뮤니티")]
+    SOURCES = [("google", "구글 항공편"), ("skyscanner", "스카이스캐너"), ("naver", "네이버 항공권"), ("sales", "특가 공지 페이지"),
+               ("feeds", "커뮤니티"), ("telegram", "텔레그램 전송")]
 
     def __init__(self, app):
         super().__init__(app.main, fg_color=BG)
@@ -3036,6 +3040,10 @@ class App(ctk.CTk):
                 if kind == "fx":
                     self._load_fx(fetch=False)
                     self.refresh_all()
+                if kind in ("telegram_missing", "telegram_failed"):
+                    msg = ("텔레그램이 설정되지 않아 알림을 못 보냈어요 · 설정에서 봇 토큰과 Chat ID를 넣어 주세요"
+                           if kind == "telegram_missing" else f"텔레그램 전송 실패: {data.get('error', '')[:80]}")
+                    self.toast_status(msg)
                 if kind == "update":
                     self._show_update_pill()
                     if self.current == "상태":
