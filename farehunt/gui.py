@@ -1011,6 +1011,13 @@ class CardCanvas:
                 return r if time.time() - r["ts"] < 3 * 86400 else None
         return None
 
+    @staticmethod
+    def _jp_cheaper(r) -> bool:
+        try:
+            return (json.loads(r["detail"] or "{}").get("diff") or 0) > 0
+        except Exception:  # noqa: BLE001
+            return False
+
     def jp_line(self, x, y, r):
         try:
             d = json.loads(r["detail"] or "{}")
@@ -1026,9 +1033,7 @@ class CardCanvas:
         _, mw, _ = self.text(x + tw + px(6), y, msg, 9, col, bold=diff > 0)
         if r["url"]:
             self.link(x + tw + mw + px(14), y, "열기 ›", lambda u=r["url"]: notify.open_url(u), color=ACCENT)
-        self.text(x + tw + px(6), y + th + px(2), f"{ago(r['ts'])} 확인 · 1엔 = {(d.get('rate') or 0):.2f}원 · 해외결제 수수료 별도",
-                  8, FAINT)
-        return y + th * 2 + px(14)
+        return y + th + px(8)
 
     def text(self, x, y, s, size=10, color=TEXT, bold=False, anchor="nw", width=None):
         it = self.cv.create_text(x, y, text=s, font=cfont(size, bold), fill=color, anchor=anchor,
@@ -1096,7 +1101,7 @@ class CardCanvas:
         return self.cv.create_polygon(pts, smooth=True, **kw)
 
     # ---------------------------------------------------------------- blocks
-    def legs(self, x, y, legs, prices=None, maxw=None):
+    def legs(self, x, y, legs, prices=None, maxw=None, compact=False):
         if not legs:
             return y
         lab_w = max(self.measure("가는 편", 9), self.measure("오는 편", 9)) + px(14)
@@ -1124,6 +1129,13 @@ class CardCanvas:
                 _, _, h = self.text(x + lab_w + name_w, y, times[i], 10, TEXT, True)
                 if prices and i < len(prices) and prices[i] is not None:
                     self.text(x + lab_w + name_w + time_w, y, fmt(prices[i]), 10, TEXT, True)
+            if compact:                       # simple card: flight and times only
+                if l.get("stops"):
+                    self.text(x + lab_w + (0 if stacked else name_w + time_w + price_w + px(8)), y + (h if stacked else 0),
+                              f"{l['stops']}회 경유", 9, WARN)
+                    y += h if stacked else 0
+                y += h + px(5)
+                continue
             y += h + px(2)
             stops = "직항" if not l.get("stops") else f"{l['stops']}회 경유"
             m = l.get("dur_min")
@@ -1259,11 +1271,12 @@ class CardCanvas:
         cx, cy, ph = self.price_line(x, y, r["price"], date_txt(r["depart"], r["ret"]), f"{self.w['id']}|{r['key']}|offer")
         y += self.chips_after_price(x, maxw, cx, cy, ph, [self.bag_label(ex)])
         y += ph + px(2)
-        y = self.gauge(x, y + px(12), g, min(px(340), maxw))
-        y = self.legs(x, y + px(4), ex.get("legs"), maxw=maxw)
         url = r["url"] or links_["스카이스캐너"]
         more_k = f"{self.w['id']}|{r['key']}|more"
         more = more_k in self.page.expanded
+        if more:
+            y = self.gauge(x, y + px(12), g, min(px(340), maxw))
+        y = self.legs(x, y + px(10 if not more else 4), ex.get("legs"), maxw=maxw, compact=not more)
         hol = holidays_kr_jp.trip_text(r["depart"], r["ret"]) if r.get("depart") else None
         if more:
             if "bag" in ex and ex.get("bag"):
@@ -1271,11 +1284,9 @@ class CardCanvas:
             if hol:
                 y = self.info_line(x, y, maxw, "공휴일", hol)
             y = self.insights(x, y + px(2), maxw, d, url)
-        else:
-            y = self.best_hint(x, y, maxw, d)
         bw, bh = self.button(x, y + px(2), "예약하기", lambda u=url: webbrowser.open(u), True)
-        n_more = sum(bool(v) for v in (d.get("signal"), d.get("deadline"), d.get("selling"), d.get("relax"), d.get("fuel"), d.get("drop_prob"), d.get("weekday"), d.get("alt"), d.get("party"),
-                                       d.get("suspect"),
+        n_more = sum(bool(v) for v in (d.get("signal"), d.get("deadline"), d.get("selling"), d.get("relax"), d.get("fuel"), d.get("drop_prob"), d.get("weekday"), d.get("alt"),
+                                       d.get("suspect"), True,
                                        d.get("value_pick"), d.get("nearby"), hol))
         lx = x + bw + px(18)
         if n_more:
@@ -1393,12 +1404,8 @@ class CardCanvas:
                     chips.append((f"왕복보다 {-diff:,.0f}원 비쌈", FAINT, CARD))
             y += self.chips_after_price(x, maxw, cx, cy, ph, chips)
             y += ph + px(2)
-            if bag.get("bag"):
-                _, _, h = self.text(x, y, f"운임 {bag['base']:,.0f}원 + 위탁수하물 {bag['bag']:,.0f}원", 9, FAINT)
-                y += h
-            y = self.gauge(x, y + px(12), g, min(px(340), maxw))
             legs = (oe.get("legs") or [])[:1] + (be.get("legs") or [])[:1]
-            y = self.legs(x, y + px(4), legs, [o_.get("price"), b_.get("price")], maxw=maxw)
+            y = self.legs(x, y + px(10), legs, [o_.get("price"), b_.get("price")], maxw=maxw, compact=True)
             bw, bh = self.button(x, y + px(2), "가는 편 예약", lambda: webbrowser.open(d.get("out_url") or links_["네이버"]), True)
             self.button(x + bw + px(8), y + px(2), "오는 편 예약", lambda: webbrowser.open(d.get("back_url") or links_["네이버"]), True)
             return y + bh + px(6)
@@ -1420,6 +1427,29 @@ class CardCanvas:
         _, _, h = self.text(x, y + px(4), "네이버를 켜 두면 다음 확인부터 시간대·직항·수하물 조건을 적용한 편도 가격으로 바뀌어요.",
                             9, FAINT, width=maxw)
         return y + h + px(10)
+
+    def pick(self, x, left_w, main, other, label, other_row, main_row, key):
+        """Simple card: show the cheaper option in full; the other one is a single line that opens on click."""
+        k = f"{self.w['id']}|{key}|other"
+
+        def block(yy):
+            yy = main(yy)
+            if not other:
+                return yy
+            open_ = k in self.page.expanded
+            diff = other_row["price"] - main_row["price"]
+            tail = f"{diff:,.0f}원 비쌈" if diff > 0 else ("같은 가격" if diff == 0 else f"{-diff:,.0f}원 쌈")
+            yy += px(8)
+            _, lw, lh = self.text(x, yy + px(4), f"{label} {fmt(other_row['price'])}", 9, MUTED, True)
+            _, tw, _ = self.text(x + lw + px(8), yy + px(4), f"· {tail}", 9, FAINT)
+            self.link(x + lw + tw + px(20), yy + px(4), "접기 ▴" if open_ else "보기 ▾",
+                      lambda: self.page._toggle_alts(k), MUTED, TEXT, 9, True)
+            yy += lh + px(10)
+            if open_:
+                self.hline(x, x + left_w, yy + px(4))
+                yy = other(yy + px(16))
+            return yy
+        return block
 
     # ---------------------------------------------------------------- whole card
     def draw(self):
@@ -1495,18 +1525,25 @@ class CardCanvas:
             combo = next(iter(page._latest(w, "combo").values()), None)
             if combo and cal and combo["ts"] < cal["ts"] - 3600:
                 combo = None
+            rt_fn = cb_fn = None
             if rt:
                 lk = all_links(w["origin"], w["destination"], rt["depart"], rt["ret"], w["adults"])
-                blocks.append(lambda yy: self.offer(x, yy, left_w, rt, page._detail(rt), "왕복 최저가", lk))
+                rt_fn = lambda yy: self.offer(x, yy, left_w, rt, page._detail(rt), "왕복 최저가", lk)  # noqa: E731
             if cal or combo:
                 ref = combo or cal
                 lk2 = all_links(w["origin"], w["destination"], ref["depart"], ref["ret"], w["adults"])
-                blocks.append(lambda yy: self.combo(x, yy, left_w, cal, combo, rt, lk2))
-                if rt and combo and combo["price"] < rt["price"]:
-                    blocks.reverse()
+                cb_fn = lambda yy: self.combo(x, yy, left_w, cal, combo, rt, lk2)  # noqa: E731
+            if rt_fn and cb_fn and combo:
+                if combo["price"] < rt["price"]:
+                    blocks.append(self.pick(x, left_w, cb_fn, rt_fn, "왕복", rt, combo, "flex"))
+                else:
+                    blocks.append(self.pick(x, left_w, rt_fn, cb_fn, "편도 2장 조합", combo, rt, "flex"))
+            else:
+                blocks += [f for f in (rt_fn, cb_fn) if f]
             jp = self._jp_row(page, w, rt["key"] if rt else None)
-            if jp:
-                blocks.insert(1 if rt else 0, lambda yy, jp=jp: self.jp_line(x, yy, jp))
+            if jp and blocks and self._jp_cheaper(jp):
+                last = blocks[-1]
+                blocks[-1] = lambda yy, jp=jp, last=last: self.jp_line(x, last(yy) + px(6), jp)  # noqa: E731
             if not blocks:
                 blocks.append(lambda yy: yy + self.text(x, yy, "아직 확인 전이에요. '지금 확인'을 누르면 바로 조회해요.", 10, MUTED)[2] + px(6))
         else:
@@ -1526,12 +1563,17 @@ class CardCanvas:
                                                               "왕복 최저가" if r["ret"] else "편도 최저가", lk)
                     pair.append(rt_fn)
                 if c:
-                    pair.append(lambda yy, c=c, r=r, lk=lk: self.combo(x, yy, left_w, None, c, r, lk))
-                    if r and c["price"] < r["price"]:
-                        pair.reverse()
+                    cb = lambda yy, c=c, r=r, lk=lk: self.combo(x, yy, left_w, None, c, r, lk)  # noqa: E731
+                    if not r:
+                        pair.append(cb)
+                    elif c["price"] < r["price"]:
+                        pair = [self.pick(x, left_w, cb, rt_fn, "왕복", r, c, key)]
+                    else:
+                        pair = [self.pick(x, left_w, rt_fn, cb, "편도 2장 조합", c, r, key)]
                 jp = self._jp_row(page, w, key)
-                if jp and rt_fn:
-                    pair.insert(pair.index(rt_fn) + 1, lambda yy, jp=jp: self.jp_line(x, yy, jp))
+                if jp and r and pair and self._jp_cheaper(jp):
+                    last = pair[-1]
+                    pair[-1] = lambda yy, jp=jp, last=last: self.jp_line(x, last(yy) + px(6), jp)  # noqa: E731
                 if not pair:
                     pair.append(lambda yy, dep=dep, ret=ret: yy + self.text(x, yy, f"{date_txt(dep, ret)}   아직 확인 전", 10, FAINT)[2] + px(6))
                 blocks += pair
@@ -1680,8 +1722,7 @@ class CardCanvas:
             y = self.info_line(x, y, maxw, "특가석", sl["text"], color=WARN)
         if sl.get("prev_text"):
             y = self.info_line(x, y, maxw, "특가석", sl["prev_text"], color=WARN)
-        if d.get("party"):
-            y = self.party_line(x, y, maxw, d["party"])
+
         if d.get("suspect"):
             sp = d["suspect"]
             rt_ = f"평점 {sp['rating']:.1f} · " if sp.get("rating") else ""

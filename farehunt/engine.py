@@ -562,13 +562,6 @@ class Engine:
         if ex.get("signal"):
             sg = ex["signal"]
             lines.append(f"🧭 {sg['label']} · {sg['reason']}")
-        if ex.get("party"):
-            pt = ex["party"]
-            if pt["diff"] <= 2000:
-                lines.append(f"👥 {pt['n']}명이 예약해도 1인당 같은 가격 확인")
-            else:
-                lines.append(f"👥 {pt['n']}명 예약 시 1인당 {fmt(pt['per_person'])} (+{pt['diff']:,.0f}원)"
-                             + ("" if pt["same_flight"] else " · 이 항공편은 남은 좌석 부족") + " · 특가석이 얼마 안 남았을 수 있어요")
         if ex.get("selling"):
             sl = ex["selling"]
             if sl.get("text"):
@@ -1021,7 +1014,7 @@ class Engine:
                           + (f" · {'역대급' if v.tier == 'mega' else '특가'} 알림 대상" if v.tier else ""))
             good = v.tier or (detail["grade"] and detail["grade"]["grade"] >= 4)
             if good and best.source != "naver_party":
-                detail["party"] = self._party_check(w, best, dep, ret, force=bool(v.tier))
+                detail["party"] = None      # 2-person check removed (not wanted; also saves searches)
             self.db.add_obs(w["id"], key, "best", best.price, best.depart_date, best.return_date, best.url, detail)
             extra_l = []
             if oc and oc["price"] < best.price:
@@ -1140,7 +1133,7 @@ class Engine:
                 detail["alt"] = self._alt_airport(w, rt.depart_date, rt.return_date, rt.price)
             detail["grade"] = self._grade_now(w, key, rt.price, detail)
             if v.tier or (detail["grade"] and detail["grade"]["grade"] >= 4):
-                detail["party"] = self._party_check(w, rt, rt.depart_date, rt.return_date, force=bool(v.tier))
+                detail["party"] = None      # 2-person check removed (not wanted; also saves searches)
             self.db.add_obs(w["id"], key, "best", rt.price, rt.depart_date, rt.return_date, rt.url, detail)
             summary += f" · 왕복 확인 {fmt(rt.price)} ({SOURCE_NAMES.get(rt.source, rt.source)})"
         elif offers == [] and not errors and (hot or w.get("sources", {}).get("naver")):
