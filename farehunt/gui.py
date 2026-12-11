@@ -1147,6 +1147,52 @@ class CardCanvas:
             y += h2 + px(8)
         return y
 
+    def date_head(self, x, y, dep, ret, note, maxw):
+        """The first thing to read in a block: the travel dates, large, with nights and days to go."""
+        def one(v):
+            try:
+                d = dt.date.fromisoformat(v)
+                return f"{d.month}/{d.day}", f"({WEEKDAYS[d.weekday()]})", d
+            except (TypeError, ValueError):
+                return v or "", "", None
+        cx, h, d1, d2 = x, 0, None, None
+        for i, v in enumerate([dep] + ([ret] if ret else [])):
+            if i:
+                _, w_, _ = self.text(cx + px(8), y + px(1), "→", 13, FAINT)
+                cx += w_ + px(16)
+            md, wd, d_ = one(v)
+            if i == 0:
+                d1 = d_
+            else:
+                d2 = d_
+            _, w_, h = self.text(cx, y, md, 15, TEXT, True)
+            cx += w_ + px(3)
+            wcol = "#7aa7ff" if d_ and d_.weekday() == 5 else ("#ff7b7b" if d_ and d_.weekday() == 6 else MUTED)
+            _, w2, _ = self.text(cx, y + px(4), wd, 10, wcol, True)
+            cx += w2
+        cx += px(12)
+        chips = []
+        if d1 and d2:
+            n = (d2 - d1).days
+            chips.append((f"{n}박 {n + 1}일" if n else "당일", MUTED, CARD_HI))
+        elif d1 and not ret:
+            chips.append(("편도", MUTED, CARD_HI))
+        if d1:
+            left = (d1 - dt.date.today()).days
+            if left >= 0:
+                chips.append((f"D-{left}" if left else "오늘 출발", WARN if left <= 14 else MUTED,
+                              WARN_BG if left <= 14 else CARD_HI))
+        for c in chips:
+            w_, _ = self.chip(cx, y + px(3), *c)
+            cx += w_ + px(6)
+        if note:
+            if cx + px(8) + self.measure(note, 9) <= x + maxw:
+                self.text(cx + px(8), y + px(6), note, 9, FAINT)
+            else:
+                _, _, nh = self.text(x, y + h + px(2), note, 9, FAINT)
+                h += nh + px(2)
+        return y + h + px(8)
+
     def price_line(self, x, y, price, dates, key, normal=TEXT):
         nz = i18n.NO_YEN
         it, pw, ph = self.text(x, y, nz + fmt(price), 20, normal, True)
@@ -1173,7 +1219,7 @@ class CardCanvas:
                 if i < steps:
                     self.cv.after(anim.FRAME_MS, roll, i + 1)
             roll()
-        _, dw, dh = self.text(x + pw + px(12), y + ph - px(26), dates, 11, MUTED)
+        dw = self.text(x + pw + px(12), y + ph - px(26), dates, 11, MUTED)[1] if dates else -px(12)
         return x + pw + px(12) + dw + px(14), y + ph - px(26), ph
 
     GRADE_STYLE = {5: ("#ffffff", "#16a34a"), 4: (GOOD, GOOD_BG), 3: (TEXT, CARD_HI), 2: (WARN, WARN_BG),
@@ -1263,12 +1309,11 @@ class CardCanvas:
 
     def offer(self, x, y, maxw, r, d, caption, links_):
         ex = d.get("extra") or {}
-        _, cw, ch = self.text(x, y, caption, 9, FAINT, True)
-        self.text(x + cw, y, f"  ·  {seller_txt(d.get('source'), d.get('agent'))}  ·  {ago(r['ts'])}", 9, FAINT)
-        y += ch + px(4)
+        y = self.date_head(x, y, r["depart"], r["ret"],
+                           f"{caption}  ·  {seller_txt(d.get('source'), d.get('agent'))}  ·  {ago(r['ts'])}", maxw)
         g = self.grade_for(r, d)
         y = self.verdict(x, y + px(4), g, maxw)
-        cx, cy, ph = self.price_line(x, y, r["price"], date_txt(r["depart"], r["ret"]), f"{self.w['id']}|{r['key']}|offer")
+        cx, cy, ph = self.price_line(x, y, r["price"], "", f"{self.w['id']}|{r['key']}|offer")
         y += self.chips_after_price(x, maxw, cx, cy, ph, [self.bag_label(ex)])
         y += ph + px(2)
         url = r["url"] or links_["스카이스캐너"]
@@ -1384,15 +1429,13 @@ class CardCanvas:
             d = self.page._detail(combo)
             o_, b_ = d.get("out") or {}, d.get("back") or {}
             oe, be = o_.get("extra") or {}, b_.get("extra") or {}
-            _, cw, ch = self.text(x, y, "편도 2장 조합", 9, FAINT, True)
             src_names = {"naver": "네이버", "google": "구글", "skyscanner": "스카이스캐너"}
             via = " + ".join(dict.fromkeys(src_names.get(k, k) for k in (d.get("sources") or ["naver"])))
-            self.text(x + cw, y, f"   {via} 최저  ·  가는 편·오는 편 따로 예약  ·  {ago(combo['ts'])}", 9, FAINT)
-            y += ch + px(4)
+            y = self.date_head(x, y, combo["depart"], combo["ret"],
+                               f"편도 2장 조합  ·  {via}  ·  {ago(combo['ts'])}", maxw)
             g = self.grade_for(combo, d)
             y = self.verdict(x, y + px(4), g, maxw)
-            cx, cy, ph = self.price_line(x, y, combo["price"], date_txt(combo["depart"], combo["ret"]),
-                                         f"{w['id']}|{combo['key']}|combo")
+            cx, cy, ph = self.price_line(x, y, combo["price"], "", f"{w['id']}|{combo['key']}|combo")
             bag = {"base": oe.get("base", 0) + be.get("base", 0), "bag": (oe.get("bag") or 0) + (be.get("bag") or 0),
                    "bag_known": oe.get("bag_known", True) and be.get("bag_known", True)} if "bag" in oe else {}
             chips = [self.bag_label(bag)]
@@ -1410,10 +1453,8 @@ class CardCanvas:
             self.button(x + bw + px(8), y + px(2), "오는 편 예약", lambda: webbrowser.open(d.get("back_url") or links_["네이버"]), True)
             return y + bh + px(6)
         d = self.page._detail(cal)
-        _, cw, ch = self.text(x, y, "편도 2장 조합", 9, FAINT, True)
-        self.text(x + cw, y, f"   날짜 캘린더 최저가  ·  {ago(cal['ts'])}", 9, FAINT)
-        y += ch + px(4)
-        cx, cy, ph = self.price_line(x, y, cal["price"], date_txt(cal["depart"], cal["ret"]), f"{w['id']}|{cal['key']}|cal")
+        y = self.date_head(x, y, cal["depart"], cal["ret"], f"편도 2장 조합  ·  날짜 캘린더 최저가  ·  {ago(cal['ts'])}", maxw)
+        cx, cy, ph = self.price_line(x, y, cal["price"], "", f"{w['id']}|{cal['key']}|cal")
         self.chip(cx, cy + px(2), "시간대·수하물 확인 전", WARN, WARN_BG)
         y += ph + px(10)
         for lab, date_, price, url in (("가는 편", cal["depart"], d.get("out"), d.get("out_url")),
